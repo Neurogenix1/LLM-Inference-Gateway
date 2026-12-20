@@ -6,6 +6,9 @@ Request/transport failures are recorded per repeat and never abort the run.
 
 from __future__ import annotations
 
+import re
+import secrets
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +25,7 @@ from .prompts import (
     build_length_prompt,
     build_long_answer_prompt,
     build_synthetic_text,
+    build_usage_text,
     tokenizer_prompt_tokens,
 )
 from .transport import post_chat, stream_chat, usage_token
@@ -31,10 +35,14 @@ E1_PROMPT_TOKENS = 50
 E2_MESSAGE_TOKENS = 80
 E2_MESSAGE_COUNTS = (1, 3, 6)
 E2_MAX_TOKENS = 1
+E2_LANGUAGES = ("en", "fa", "code")
 
 E3_PROMPT_TOKENS = 120
 
-E5_TRUNCATION_RATIO = 0.8
+E5_CALIBRATION_TOKENS = 1000
+E5_MULTIPLIERS = (1.25, 1.6)
+E5_TRUNCATION_MARGIN = 1.1
+E5_WORKS_RATIO = 0.9
 E5_MAX_TOKENS = 1
 
 E7_MAX_TOKENS = 20
@@ -251,8 +259,11 @@ def run_usage_suite(
     model: str,
     repeat: int,
     tokenizer_path: str | None,
+    lang: str = "en",
 ) -> dict:
     """E2: compare backend prompt token usage with our counts for 1/3/6 messages."""
+    if lang not in E2_LANGUAGES:
+        raise ValueError(f"unknown usage language: {lang!r}")
     tokenizer = None
     tokenizer_error = None
     if tokenizer_path:
@@ -280,7 +291,7 @@ def run_usage_suite(
                     f"{type(exc).__name__}: {exc}"
                 )
 
-    message_text = build_synthetic_text(E2_MESSAGE_TOKENS)
+    message_text = build_usage_text(lang, E2_MESSAGE_TOKENS)
     requests = []
     for message_count in E2_MESSAGE_COUNTS:
         messages = build_conversation(message_count, message_text)
@@ -312,6 +323,11 @@ def run_usage_suite(
             approx_diff = (
                 backend_tokens - approx_count if backend_tokens is not None else None
             )
+            approx_ratio = (
+                backend_tokens / approx_count
+                if backend_tokens is not None and approx_count > 0
+                else None
+            )
             tokenizer_diff = (
                 backend_tokens - tokenizer_count
                 if backend_tokens is not None and tokenizer_count is not None
@@ -319,6 +335,7 @@ def run_usage_suite(
             )
             requests.append(
                 {
+                    "language": lang,
                     "conversation": f"{message_count}-message",
                     "message_count": message_count,
                     "repeat": index,
@@ -342,6 +359,7 @@ def run_usage_suite(
                         if approx_diff is not None
                         else None
                     ),
+                    "backend_to_approx_ratio": approx_ratio,
                     "tokenizer_prompt_tokens": tokenizer_count,
                     "tokenizer_difference": tokenizer_diff,
                     "tokenizer_difference_per_message": (
@@ -355,6 +373,8 @@ def run_usage_suite(
                 }
             )
     return {
+        "language": lang,
+        "message_text_chars": len(message_text),
         "tokenizer_path": str(tokenizer_path) if tokenizer_path else None,
         "tokenizer_error": tokenizer_error,
         "message_target_tokens": E2_MESSAGE_TOKENS,
@@ -520,58 +540,172 @@ def run_length_suite(
     repeat: int,
     sizes: list[int],
     max_tokens: int,
+    vary_prompt: bool = False,
 ) -> dict:
-    """E4: stream prompts of increasing target length to see latency scaling."""
+    """E4: stream prompts of increasing target length to see latency scaling.
+
+    With vary_prompt, every request prompt starts with a unique random token
+    so repeated prompts cannot hit the backend prefix cache.
+    """
     size_results = []
     for size in sizes:
-        prompt = build_length_prompt(size)
-        # WHY identical stream/max_tokens settings across sizes: prompt length
-        # is the only variable when comparing TTFT and prompt tok/s.
-        payload = _stream_payload(model, prompt, max_tokens)
+        base_prompt = build_length_prompt(size)
+        base_approx = approx_token_count(base_prompt)
+        base_chars = len(base_prompt)
         requests = []
         for index in range(1, repeat + 1):
+            vary_token = None
+            prefix = ""
+            if vary_prompt:
+                vary_token = secrets.token_hex(8)
+                prefix = f"[vary-{vary_token}] "
+            prompt = prefix + base_prompt
+            # WHY identical stream/max_tokens settings across sizes: prompt
+            # length is the only variable when comparing TTFT and prompt tok/s.
+            payload = _stream_payload(model, prompt, max_tokens)
             raw = stream_chat(client, url, payload)
-            requests.append(
-                summarize_stream(
-                    raw,
-                    repeat=index,
-                    target_tokens=size,
-                    prompt_approx_tokens=approx_token_count(prompt),
-                    sent_chars=len(prompt),
-                )
-            )
-        size_results.append(
-            {
+            extra = {
+                "repeat": index,
                 "target_tokens": size,
                 "prompt_approx_tokens": approx_token_count(prompt),
                 "sent_chars": len(prompt),
+                "vary_token": vary_token,
+            }
+            requests.append(summarize_stream(raw, **extra))
+        size_results.append(
+            {
+                "target_tokens": size,
+                "base_prompt_approx_tokens": base_approx,
+                "base_sent_chars": base_chars,
+                "prompt_approx_tokens": base_approx,
+                "sent_chars": base_chars,
                 "requests": requests,
             }
         )
-    return {"max_tokens": max_tokens, "sizes": size_results}
+    return {
+        "max_tokens": max_tokens,
+        "vary_prompt": vary_prompt,
+        "sizes": size_results,
+    }
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_OLLAMA_PS_ROW_RE = re.compile(
+    r"^(?P<name>\S+)\s+(?P<id>[0-9a-fA-F]{6,})\s+"
+    r"(?P<size>[\d.]+\s+[A-Za-z]+)\s+(?P<processor>.+?)\s+"
+    r"(?P<context>\d+)\s+(?P<until>.+)$"
+)
+
+
+def _clean_ollama_ps_output(text: str) -> str:
+    cleaned = _ANSI_RE.sub("", text)
+    lines = []
+    for line in cleaned.splitlines():
+        ascii_line = "".join(
+            ch
+            for ch in line
+            if ch == "\t" or (ch.isprintable() and ord(ch) < 128)
+        )
+        lines.append(ascii_line.rstrip())
+    return "\n".join(lines)
+
+
+def read_ollama_ps(model: str, timeout_s: float = 15.0) -> dict:
+    """Read the loaded-model table from `ollama ps` (read-only)."""
+    result = {
+        "available": False,
+        "raw": "",
+        "error": None,
+        "name": None,
+        "id": None,
+        "size": None,
+        "processor": None,
+        "context": None,
+        "until": None,
+    }
+    try:
+        completed = subprocess.run(
+            ["ollama", "ps"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+        )
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+    raw = _clean_ollama_ps_output(completed.stdout or "")
+    result["raw"] = raw
+    if completed.returncode != 0:
+        result["error"] = (
+            f"ollama ps exited with {completed.returncode}: "
+            f"{(completed.stderr or '').strip()[:200]}"
+        )
+        return result
+    result["available"] = True
+    rows = []
+    for line in raw.splitlines():
+        match = _OLLAMA_PS_ROW_RE.match(line.strip())
+        if match:
+            rows.append(match.groupdict())
+    target = model.strip()
+    matched = None
+    for row in rows:
+        if row["name"] == target:
+            matched = row
+            break
+    if matched is None:
+        for row in rows:
+            name = row["name"]
+            if name == target + ":latest" or target == name + ":latest":
+                matched = row
+                break
+    if matched is None:
+        result["error"] = f"model {model!r} not found in `ollama ps` output"
+        return result
+    result.update(
+        {
+            "name": matched["name"],
+            "id": matched["id"],
+            "size": matched["size"],
+            "processor": matched["processor"],
+            "context": int(matched["context"]),
+            "until": matched["until"],
+        }
+    )
+    return result
 
 
 def _classify_context(
     status: int | None,
     error: str | None,
     backend_prompt_tokens: int | None,
-    sent_approx_tokens: int,
+    context: int | None,
+    calibrated_sent_tokens: float | None,
 ) -> str:
     if status is None or not (200 <= status < 300):
         return "error"
     if error:
         return "error"
-    if backend_prompt_tokens is None:
+    if backend_prompt_tokens is None or context is None:
         return "unknown"
-    # WHY a ratio instead of equality: our count is an estimate, so a modest
-    # tokenizer difference is tolerated. Truncation to a much smaller context
-    # shows up as backend prompt_tokens far below the sent estimate.
+    # WHY backend truth: a truncated request is one where the calibrated sent
+    # length is clearly above the context (> 1.1x) yet the backend reports a
+    # prompt token count at or below the context size.
     if (
-        sent_approx_tokens > 0
-        and backend_prompt_tokens < sent_approx_tokens * E5_TRUNCATION_RATIO
+        calibrated_sent_tokens is not None
+        and calibrated_sent_tokens > E5_TRUNCATION_MARGIN * context
+        and backend_prompt_tokens <= context
     ):
         return "truncated"
-    return "works"
+    if (
+        calibrated_sent_tokens is not None
+        and calibrated_sent_tokens > 0
+        and backend_prompt_tokens >= E5_WORKS_RATIO * calibrated_sent_tokens
+    ):
+        return "works"
+    return "other"
 
 
 def run_context_suite(
@@ -579,59 +713,151 @@ def run_context_suite(
     url: str,
     model: str,
     repeat: int,
-    target_tokens: int,
+    calibration_tokens: int = E5_CALIBRATION_TOKENS,
+    context_size: int | None = None,
 ) -> dict:
-    """E5: send an oversized prompt and classify error/truncated/works."""
-    prompt = build_context_prompt(target_tokens)
-    sent_approx = approx_token_count(prompt)
-    payload = {
+    """E5: calibrate our estimate against backend usage, then probe context.
+
+    Step 1 sends a ~1000-approx-token prompt (max_tokens=1) and computes
+    ratio = usage.prompt_tokens / approx_tokens. Step 2 reads the context size
+    from `ollama ps` and builds prompts whose calibrated real length is 1.25x
+    and 1.6x that context (approx_tokens = target_real / ratio).
+    """
+    calibration_prompt = build_context_prompt(calibration_tokens)
+    calibration_approx = approx_token_count(calibration_prompt)
+    calibration_payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": calibration_prompt}],
         "temperature": 0,
         "stream": False,
         "max_tokens": E5_MAX_TOKENS,
     }
-    requests = []
-    for index in range(1, repeat + 1):
-        raw = post_chat(client, url, payload)
-        # Backend usage.prompt_tokens is the truth for how many prompt tokens
-        # were actually accepted/processed (compare with our sent estimate).
-        backend_tokens = usage_token(raw.get("usage"), "prompt_tokens")
-        outcome = _classify_context(
-            raw.get("status"), raw.get("error"), backend_tokens, sent_approx
-        )
-        ratio = (
-            backend_tokens / sent_approx
-            if backend_tokens is not None and sent_approx > 0
-            else None
-        )
-        requests.append(
-            {
-                "repeat": index,
-                "status": raw.get("status"),
-                "error": raw.get("error"),
-                "outcome": outcome,
-                "sent_chars": len(prompt),
-                "sent_approx_tokens": sent_approx,
-                "backend_prompt_tokens": backend_tokens,
-                "prompt_ratio": ratio,
-                "completion_tokens": usage_token(
-                    raw.get("usage"), "completion_tokens"
-                ),
-                "content_chars": raw.get("content_chars"),
-                "t_sent": raw.get("t_sent"),
-                "t_response": raw.get("t_response"),
-                "elapsed_ms": raw.get("elapsed_ms"),
-                "body_excerpt": raw.get("body_excerpt", ""),
-            }
-        )
-    return {
-        "target_tokens": target_tokens,
-        "sent_chars": len(prompt),
-        "sent_approx_tokens": sent_approx,
-        "truncation_ratio_threshold": E5_TRUNCATION_RATIO,
+    raw = post_chat(client, url, calibration_payload)
+    calibration_backend = usage_token(raw.get("usage"), "prompt_tokens")
+    calibration_ratio = (
+        calibration_backend / calibration_approx
+        if calibration_backend is not None and calibration_approx > 0
+        else None
+    )
+    calibration = {
+        "requested_approx_tokens": calibration_tokens,
+        "sent_chars": len(calibration_prompt),
+        "approx_tokens": calibration_approx,
+        "status": raw.get("status"),
+        "error": raw.get("error"),
+        "backend_prompt_tokens": calibration_backend,
+        "completion_tokens": usage_token(raw.get("usage"), "completion_tokens"),
+        "finish_reason": raw.get("finish_reason"),
+        "ratio": calibration_ratio,
+        "elapsed_ms": raw.get("elapsed_ms"),
+        "body_excerpt": raw.get("body_excerpt", ""),
+        "error_body": raw.get("body_excerpt", "") if raw.get("error") else "",
         "max_tokens": E5_MAX_TOKENS,
-        "requests": requests,
+    }
+
+    if context_size is not None:
+        context_info = {
+            "value": context_size,
+            "source": "cli override",
+            "ollama_ps": None,
+        }
+    else:
+        ps_info = read_ollama_ps(model)
+        context_info = {
+            "value": ps_info.get("context"),
+            "source": "ollama ps",
+            "ollama_ps": ps_info,
+        }
+
+    targets = []
+    context_value = context_info.get("value")
+    if (
+        calibration_ratio is not None
+        and calibration_ratio > 0
+        and isinstance(context_value, int)
+        and context_value > 0
+    ):
+        for multiplier in E5_MULTIPLIERS:
+            target_real_tokens = context_value * multiplier
+            approx_target = max(1, round(target_real_tokens / calibration_ratio))
+            prompt = build_context_prompt(approx_target)
+            approx_tokens = approx_token_count(prompt)
+            calibrated_sent_tokens = approx_tokens * calibration_ratio
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+                "stream": False,
+                "max_tokens": E5_MAX_TOKENS,
+            }
+            requests = []
+            for index in range(1, repeat + 1):
+                raw = post_chat(client, url, payload)
+                backend_tokens = usage_token(raw.get("usage"), "prompt_tokens")
+                outcome = _classify_context(
+                    raw.get("status"),
+                    raw.get("error"),
+                    backend_tokens,
+                    context_value,
+                    calibrated_sent_tokens,
+                )
+                requests.append(
+                    {
+                        "multiplier": multiplier,
+                        "target_real_tokens": target_real_tokens,
+                        "repeat": index,
+                        "status": raw.get("status"),
+                        "error": raw.get("error"),
+                        "outcome": outcome,
+                        "sent_chars": len(prompt),
+                        "approx_tokens": approx_tokens,
+                        "calibrated_sent_tokens": calibrated_sent_tokens,
+                        "backend_prompt_tokens": backend_tokens,
+                        "backend_to_calibrated_ratio": (
+                            backend_tokens / calibrated_sent_tokens
+                            if backend_tokens is not None
+                            and calibrated_sent_tokens > 0
+                            else None
+                        ),
+                        "backend_to_approx_ratio": (
+                            backend_tokens / approx_tokens
+                            if backend_tokens is not None and approx_tokens > 0
+                            else None
+                        ),
+                        "finish_reason": raw.get("finish_reason"),
+                        "completion_tokens": usage_token(
+                            raw.get("usage"), "completion_tokens"
+                        ),
+                        "content_chars": raw.get("content_chars"),
+                        "reasoning_chars": raw.get("reasoning_chars"),
+                        "t_sent": raw.get("t_sent"),
+                        "t_response": raw.get("t_response"),
+                        "elapsed_ms": raw.get("elapsed_ms"),
+                        "body_excerpt": raw.get("body_excerpt", ""),
+                        "error_body": (
+                            raw.get("body_excerpt", "") if raw.get("error") else ""
+                        ),
+                    }
+                )
+            targets.append(
+                {
+                    "multiplier": multiplier,
+                    "target_real_tokens": target_real_tokens,
+                    "approx_tokens_requested": approx_target,
+                    "sent_chars": len(prompt),
+                    "approx_tokens": approx_tokens,
+                    "calibrated_sent_tokens": calibrated_sent_tokens,
+                    "requests": requests,
+                }
+            )
+    return {
+        "calibration": calibration,
+        "context": context_info,
+        "multipliers": list(E5_MULTIPLIERS),
+        "truncation_margin": E5_TRUNCATION_MARGIN,
+        "works_ratio_threshold": E5_WORKS_RATIO,
+        "max_tokens": E5_MAX_TOKENS,
+        "targets": targets,
     }
 
 

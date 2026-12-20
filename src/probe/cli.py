@@ -30,7 +30,7 @@ from .transport import (
 DEFAULT_REPEAT = 3
 DEFAULT_LEVELS = "1,2,3,4"
 DEFAULT_SIZES = "100,500,1500,3000"
-DEFAULT_CONTEXT_TARGET_TOKENS = 200_000
+DEFAULT_CALIBRATION_TOKENS = 1000
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_E7_MAX_TOKENS = 20
 
@@ -165,6 +165,16 @@ def build_parser() -> argparse.ArgumentParser:
             "(needs `uv run --extra tokenizers ...`)"
         ),
     )
+    usage.add_argument(
+        "--lang",
+        choices=("en", "fa", "code"),
+        default="en",
+        help=(
+            "message text language/kind: en synthetic sentences, fa varied "
+            "Persian prose, code Python snippet with varied identifiers "
+            "(default: en)"
+        ),
+    )
 
     concurrency = subparsers.add_parser(
         "concurrency",
@@ -203,19 +213,41 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=f"max_tokens sent to the backend (default: {DEFAULT_MAX_TOKENS})",
     )
+    length.add_argument(
+        "--vary-prompt",
+        action="store_true",
+        help=(
+            "prepend a unique random token to the start of every request "
+            "prompt so repeats cannot hit the prefix cache"
+        ),
+    )
 
     ctx = subparsers.add_parser(
         "ctx",
         parents=[common],
-        help="E5: oversized prompt - error, truncated, or works",
+        help=(
+            "E5: calibrated oversized prompts (1.25x/1.6x context) - "
+            "error, truncated, or works"
+        ),
     )
     ctx.add_argument(
-        "--target-tokens",
+        "--calibration-tokens",
         type=positive_int,
-        default=DEFAULT_CONTEXT_TARGET_TOKENS,
+        default=DEFAULT_CALIBRATION_TOKENS,
+        metavar="N",
         help=(
-            "approximate prompt tokens to send, clearly above the model "
-            f"context (default: {DEFAULT_CONTEXT_TARGET_TOKENS})"
+            "approximate tokens for the calibration prompt used to compute "
+            f"the backend/approx ratio (default: {DEFAULT_CALIBRATION_TOKENS})"
+        ),
+    )
+    ctx.add_argument(
+        "--context-size",
+        type=positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "optional override for the context size normally read from "
+            "`ollama ps` (CONTEXT column)"
         ),
     )
 
@@ -301,14 +333,18 @@ def build_environment(
         environment["max_tokens"] = args.max_tokens
     elif args.command == "usage":
         environment["tokenizer"] = args.tokenizer
+        environment["lang"] = args.lang
     elif args.command == "concurrency":
         environment["levels"] = args.levels
         environment["max_tokens"] = args.max_tokens
     elif args.command == "length":
         environment["sizes"] = args.sizes
         environment["max_tokens"] = args.max_tokens
+        environment["vary_prompt"] = args.vary_prompt
     elif args.command == "ctx":
-        environment["target_tokens"] = args.target_tokens
+        environment["calibration_tokens"] = args.calibration_tokens
+        environment["context_size"] = args.context_size
+        environment["max_tokens"] = 1
     elif args.command in ("compat", "maxtokens"):
         environment["max_tokens"] = args.max_tokens
     return environment
@@ -326,7 +362,7 @@ def run_experiment(args: argparse.Namespace, client, endpoint: str) -> dict:
         )
     if args.command == "usage":
         return run_usage_suite(
-            client, endpoint, args.model, args.repeat, args.tokenizer
+            client, endpoint, args.model, args.repeat, args.tokenizer, args.lang
         )
     if args.command == "concurrency":
         return run_concurrency_suite(
@@ -345,10 +381,16 @@ def run_experiment(args: argparse.Namespace, client, endpoint: str) -> dict:
             args.repeat,
             args.sizes,
             args.max_tokens,
+            args.vary_prompt,
         )
     if args.command == "ctx":
         return run_context_suite(
-            client, endpoint, args.model, args.repeat, args.target_tokens
+            client,
+            endpoint,
+            args.model,
+            args.repeat,
+            args.calibration_tokens,
+            args.context_size,
         )
     if args.command == "compat":
         return run_compat_suite(

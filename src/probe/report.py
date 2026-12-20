@@ -171,11 +171,12 @@ def _report_usage(environment: dict, data: dict) -> None:
         environment,
         "E2",
         "usage",
-        f"repeat: {environment.get('repeat')}",
+        f"repeat: {environment.get('repeat')}, lang: {data.get('language', 'en')}",
     )
     print(
-        f"Each conversation message carries the same synthetic text "
-        f"(target ~{_int(data.get('message_target_tokens'))} tokens). "
+        f"Each conversation message carries the same {data.get('language', 'en')} "
+        f"text (target ~{_int(data.get('message_target_tokens'))} tokens; "
+        f"{_int(data.get('message_text_chars'))} chars per message). "
         "Approx count = sum(ceil(chars/4) + 4) over messages (gateway formula)."
     )
     if data.get("tokenizer_path"):
@@ -196,6 +197,7 @@ def _report_usage(environment: dict, data: dict) -> None:
         "approx count",
         "approx delta",
         "approx delta/msg",
+        "ratio (backend/approx)",
         "tokenizer count",
         "tok delta",
         "tok delta/msg",
@@ -212,6 +214,7 @@ def _report_usage(environment: dict, data: dict) -> None:
                 _int(row.get("approx_prompt_tokens")),
                 _int(row.get("approx_difference")),
                 _num(row.get("approx_difference_per_message"), 2),
+                _ratio(row.get("backend_to_approx_ratio")),
                 _int(row.get("tokenizer_prompt_tokens")),
                 _int(row.get("tokenizer_difference")),
                 _num(row.get("tokenizer_difference_per_message"), 2),
@@ -221,8 +224,8 @@ def _report_usage(environment: dict, data: dict) -> None:
     _table(headers, rows)
     print(
         "Notes: delta = backend prompt_tokens - our count; delta/msg = delta / "
-        "message_count. Backend usage.prompt_tokens is always the truth. Raw "
-        "numbers are in the JSON."
+        "message_count; ratio = backend prompt_tokens / approx count. Backend "
+        "usage.prompt_tokens is always the truth. Raw numbers are in the JSON."
     )
     print()
 
@@ -327,6 +330,11 @@ def _report_length(environment: dict, data: dict) -> None:
         f"Target prompt lengths are approximate; backend usage.prompt_tokens is "
         f"the truth. max_tokens={_int(data.get('max_tokens'))}; temperature=0."
     )
+    if data.get("vary_prompt"):
+        print(
+            "Prefix-cache variation: every request prompt starts with a unique "
+            "random token ([vary-<hex>]); see vary_token in the JSON."
+        )
     print()
     headers = [
         "target tok",
@@ -379,45 +387,84 @@ def _report_context(environment: dict, data: dict) -> None:
         environment,
         "E5",
         "ctx",
-        f"repeat: {environment.get('repeat')}, target: {_int(data.get('target_tokens'))}",
+        f"repeat: {environment.get('repeat')}",
     )
+    calibration = data.get("calibration", {})
+    context_info = data.get("context", {})
     print(
-        f"Sent prompt: {_int(data.get('sent_chars'))} chars, approx "
-        f"{_int(data.get('sent_approx_tokens'))} tokens. Outcome 'truncated' if "
-        f"backend usage.prompt_tokens < {_num(data.get('truncation_ratio_threshold'), 2)} "
-        "x sent approx tokens."
+        "Calibration: approx "
+        f"{_int(calibration.get('approx_tokens'))} tokens "
+        f"({_int(calibration.get('sent_chars'))} chars) -> status "
+        f"{_int(calibration.get('status'))}, backend prompt_tokens "
+        f"{_int(calibration.get('backend_prompt_tokens'))}, ratio "
+        f"{_ratio(calibration.get('ratio'))}."
+    )
+    if calibration.get("error"):
+        print(f"Calibration error: {_error(calibration.get('error'))}")
+    print(
+        f"Context: {_int(context_info.get('value'))} "
+        f"(source: {_text(context_info.get('source'))})."
+    )
+    ps_info = context_info.get("ollama_ps") or {}
+    if ps_info.get("error"):
+        print(f"ollama ps note: {_error(ps_info.get('error'))}")
+    print(
+        f"Classification: error = non-2xx/transport; truncated = backend "
+        f"prompt_tokens <= context while calibrated sent length > "
+        f"{_num(data.get('truncation_margin'), 2)} x context; works = backend "
+        f"prompt_tokens >= {_num(data.get('works_ratio_threshold'), 2)} x "
+        f"calibrated sent length. max_tokens={_int(data.get('max_tokens'))}; "
+        "temperature=0."
     )
     print()
+    if not data.get("targets"):
+        print("No calibrated target prompts were run.")
+        print()
+        return
     headers = [
+        "multiplier",
+        "target real tok",
+        "approx tok",
         "repeat",
         "status",
         "outcome",
         "sent chars",
-        "sent approx tok",
+        "calibrated sent tok",
         "backend prompt_tok (truth)",
-        "backend/sent ratio",
+        "backend/calibrated ratio",
+        "finish_reason",
+        "completion_tokens",
         "error",
+        "error body",
     ]
     rows = []
-    for row in data.get("requests", []):
-        rows.append(
-            [
-                _int(row.get("repeat")),
-                _int(row.get("status")),
-                _text(row.get("outcome")),
-                _int(row.get("sent_chars")),
-                _int(row.get("sent_approx_tokens")),
-                _int(row.get("backend_prompt_tokens")),
-                _ratio(row.get("prompt_ratio")),
-                _error(row.get("error")),
-            ]
-        )
+    for target in data.get("targets", []):
+        for row in target.get("requests", []):
+            rows.append(
+                [
+                    _num(target.get("multiplier"), 2),
+                    _num(target.get("target_real_tokens"), 1),
+                    _int(row.get("approx_tokens")),
+                    _int(row.get("repeat")),
+                    _int(row.get("status")),
+                    _text(row.get("outcome")),
+                    _int(row.get("sent_chars")),
+                    _num(row.get("calibrated_sent_tokens"), 1),
+                    _int(row.get("backend_prompt_tokens")),
+                    _ratio(row.get("backend_to_calibrated_ratio")),
+                    _text(row.get("finish_reason")),
+                    _int(row.get("completion_tokens")),
+                    _error(row.get("error")),
+                    _text(row.get("error_body"), 110),
+                ]
+            )
     _table(headers, rows)
     print(
-        "Notes: outcomes are error (non-2xx/transport failure), truncated "
-        "(backend prompt_tokens far below the sent estimate), works (backend "
-        "prompt_tokens close to sent estimate), or unknown (no usage). Backend "
-        "usage.prompt_tokens is the truth. Raw numbers are in the JSON."
+        "Notes: calibration ratio = backend usage.prompt_tokens / approx tokens "
+        "for the ~1000-token prompt. Target approx tokens = round(target real "
+        "tokens / calibration ratio); calibrated sent tokens = approx tokens x "
+        "calibration ratio. Classification uses backend usage.prompt_tokens as "
+        "the truth. Raw numbers are in the JSON."
     )
     print()
 

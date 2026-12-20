@@ -1,10 +1,11 @@
-# Ollama probe (Stage 4a.1 research tooling)
+# Ollama probe (Stage 4a.2 research tooling)
 
 A small standalone CLI that measures a real Ollama server through its
 OpenAI-compatible `POST /v1/chat/completions` endpoint. It is **not** part of the
-gateway and sends all requests with `temperature: 0` and synthetic prompts made
-from repeated plain sentences. Prompt targets are approximate; the backend's
-own `usage.prompt_tokens` is always reported as the truth. Streaming timing is
+gateway and sends all requests with `temperature: 0` and synthetic prompts
+(repeated plain sentences, varied prose, or code snippets depending on the
+experiment). Prompt targets are approximate; the backend's own
+`usage.prompt_tokens` is always reported as the truth. Streaming timing is
 reasoning-aware: reasoning deltas (`reasoning` or `reasoning_content`) and
 content deltas are timed and counted separately.
 
@@ -119,14 +120,23 @@ name outside the known OpenAI/reasoning set is kept in `unknown_delta_fields`
 ### E2 — `usage` (prompt token usage vs our count)
 
 Builds 1-, 3-, and 6-message conversations, each message containing the same
-synthetic text, and compares the backend's `usage.prompt_tokens` with our
-counts. The approximate count is always computed using the gateway formula:
+text, and compares the backend's `usage.prompt_tokens` with our counts. The
+approximate count is always computed using the gateway formula:
 `ceil(chars / 4) + 4` per message. With `--tokenizer`, the exact tokenizer
 count is also computed as `tokenizer_tokens(without special tokens) + 4` per
-message, plus Δ and Δ per message for both counts.
+message, plus delta, delta per message, and `ratio = backend / approx` for both
+counts.
+
+`--lang` selects the message text: `en` (default) uses the repeated synthetic
+English sentences; `fa` uses varied Persian prose with distinct sentences;
+`code` uses a Python snippet repeated with varied identifiers. `fa` and `code`
+are sized to the exact character length of the `en` text, so all three share
+the same approximate count per message.
 
 ```powershell
 uv run probe usage --model $model --out results/
+uv run probe usage --model $model --lang fa --out results/
+uv run probe usage --model $model --lang code --out results/
 
 # Exact tokenizer counts (needs the optional extra)
 $tokenizer = "C:\path\to\tokenizer.json"
@@ -163,22 +173,37 @@ prompt tok/s (prompt_tokens divided by time from send to the first generated
 reasoning/content token, falling back to first-any chunk), and decode tok/s.
 `--max-tokens` defaults to 1024.
 
+`--vary-prompt` prepends a unique random token (`[vary-<hex>] `) to the start
+of every request prompt, so repeated prompts are true prefix-cache misses; each
+request records `vary_token`, and `prompt_approx_tokens`/`sent_chars` include
+the prefix.
+
 ```powershell
 uv run probe length --model $model --sizes 100,500,1500,3000 --repeat 3 --out results/
+uv run probe length --model $model --sizes 500,3000 --repeat 3 --vary-prompt --out results/
 ```
 
-### E5 — `ctx` (prompt larger than the model's context)
+### E5 — `ctx` (calibrated prompt larger than the model's context)
 
-Sends an oversized prompt and classifies each repeat as `error`, `truncated`
-(backend `usage.prompt_tokens` is less than 80% of the sent approximate token
-count), `works`, or `unknown` (no usage returned). The default target is
-200,000 approximate tokens; raise it if the model's context is that large, and
-check the model context shown by `ollama ps` / `ollama show` before running.
+Step 1 sends a calibration prompt of `--calibration-tokens` (default 1000)
+approximate tokens made of varied prose (distinct sentences) with `max_tokens=1`
+and computes `ratio = usage.prompt_tokens / approx_tokens`. Step 2 reads the
+context size from `ollama ps` (`CONTEXT` column; `--context-size N` is an
+optional override) and builds varied prompts whose calibrated real length is
+1.25x and 1.6x the context: `approx_tokens = target_real / ratio`, where
+`calibrated sent tokens = approx_tokens x ratio`.
+
+Each repeat is classified using backend truth only: `error` (non-2xx or
+transport failure), `truncated` (backend `usage.prompt_tokens <= context` while
+calibrated sent length is > 1.1x context), `works` (backend `usage.prompt_tokens`
+is >= 0.90x the calibrated sent length), or `other` if neither rule matches.
+The report includes status, outcome, sent chars, calibrated sent tokens,
+backend prompt tokens, backend/calibrated ratio, `finish_reason`,
+`completion_tokens`, and any error body. `max_tokens=1`, `temperature=0`.
 
 ```powershell
-# Use --repeat 1 if the oversized prompt is slow or memory-heavy
 ollama ps
-uv run probe ctx --model $model --target-tokens 200000 --repeat 1 --out results/
+uv run probe ctx --model $model --repeat 3 --out results/
 ollama ps
 ```
 
@@ -272,4 +297,5 @@ can be compared within a run. Definitions:
   `reasoning_field`) and records message field names seen.
 
 `ollama list`, `ollama ps`, and server environment values are not captured by
-the tool; record them by hand as described above alongside each JSON file.
+the tool (E5 reads `ollama ps` for the context size and records the raw output
+in its JSON); record them by hand as described above alongside each JSON file.
