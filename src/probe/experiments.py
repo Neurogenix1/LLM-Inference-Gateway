@@ -27,21 +27,15 @@ from .prompts import (
 from .transport import post_chat, stream_chat, usage_token
 
 E1_PROMPT_TOKENS = 50
-E1_MAX_TOKENS = 64
 
 E2_MESSAGE_TOKENS = 80
 E2_MESSAGE_COUNTS = (1, 3, 6)
 E2_MAX_TOKENS = 1
 
 E3_PROMPT_TOKENS = 120
-E3_MAX_TOKENS = 128
-
-E4_MAX_TOKENS = 32
 
 E5_TRUNCATION_RATIO = 0.8
 E5_MAX_TOKENS = 1
-
-E6_MAX_TOKENS = 32
 
 E7_MAX_TOKENS = 20
 
@@ -76,20 +70,39 @@ def summarize_stream(raw: dict, **extra) -> dict:
     """Add derived gaps/rates to raw stream timings; keep raw numbers intact."""
     t_sent = raw.get("t_sent")
     t_headers = raw.get("t_headers")
-    t_first = raw.get("t_first_content_chunk")
+    t_first_any = raw.get("t_first_any_chunk")
+    if t_first_any is None:
+        t_first_any = raw.get("t_first_chunk")
+    t_first_reasoning = raw.get("t_first_reasoning_chunk")
+    t_first_content = raw.get("t_first_content_chunk")
     t_last = raw.get("t_last_chunk")
     usage = raw.get("usage")
     prompt_tokens = usage_token(usage, "prompt_tokens")
     completion_tokens = usage_token(usage, "completion_tokens")
     total_tokens = usage_token(usage, "total_tokens")
 
-    # TTFT is send -> first content token (includes connect, headers, queue,
-    # prefill, and the first sampled token). Decode time is first -> last
-    # content/usage chunk, matching completion_tokens / (t_last - t_first).
+    # First generated token: earliest non-empty reasoning or content delta.
+    # Backend usage.completion_tokens includes reasoning tokens, so the decode
+    # window starts at the first generated token of either kind; starting at
+    # the first content chunk would exclude reasoning time and overstate tok/s.
+    token_times = [
+        value
+        for value in (t_first_reasoning, t_first_content)
+        if value is not None
+    ]
+    t_first_generated = min(token_times) if token_times else None
+
     headers_ms = _ms_between(t_sent, t_headers)
-    headers_to_first_content_ms = _ms_between(t_headers, t_first)
-    ttft_ms = _ms_between(t_sent, t_first)
-    first_to_last_ms = _ms_between(t_first, t_last)
+    headers_to_first_any_ms = _ms_between(t_headers, t_first_any)
+    headers_to_first_content_ms = _ms_between(t_headers, t_first_content)
+    # Two TTFT flavors: send -> first parsed SSE chunk (any chunk) and
+    # send -> first non-empty content delta.
+    ttft_first_any_ms = _ms_between(t_sent, t_first_any)
+    ttft_content_ms = _ms_between(t_sent, t_first_content)
+    # Legacy alias kept in JSON: ttft_ms is the first-content-chunk TTFT.
+    ttft_ms = ttft_content_ms
+    ttft_first_token_ms = _ms_between(t_sent, t_first_generated)
+    first_to_last_ms = _ms_between(t_first_generated, t_last)
     total_ms = _ms_between(t_sent, t_last)
 
     decode_tokens_per_s = None
@@ -100,11 +113,22 @@ def summarize_stream(raw: dict, **extra) -> dict:
     ):
         decode_tokens_per_s = completion_tokens / (first_to_last_ms / 1000.0)
 
-    # WHY prompt tok/s uses TTFT as denominator: it includes prefill plus the
-    # first generated token, so it approximates prompt processing rate for E4.
+    # WHY prompt tok/s uses the first generated token: prompt processing ends
+    # when the model emits its first token (reasoning or content), so later
+    # reasoning time is not charged to prefill. Fall back to first-any-chunk
+    # when no generated token was observed.
+    prompt_anchor_ms = (
+        ttft_first_token_ms
+        if ttft_first_token_ms is not None
+        else ttft_first_any_ms
+    )
     prompt_tokens_per_s = None
-    if prompt_tokens is not None and ttft_ms is not None and ttft_ms > 0:
-        prompt_tokens_per_s = prompt_tokens / (ttft_ms / 1000.0)
+    if (
+        prompt_tokens is not None
+        and prompt_anchor_ms is not None
+        and prompt_anchor_ms > 0
+    ):
+        prompt_tokens_per_s = prompt_tokens / (prompt_anchor_ms / 1000.0)
 
     row = {
         **extra,
@@ -113,22 +137,36 @@ def summarize_stream(raw: dict, **extra) -> dict:
         "t_sent": t_sent,
         "t_headers": t_headers,
         "t_first_chunk": raw.get("t_first_chunk"),
-        "t_first_content_chunk": t_first,
+        "t_first_any_chunk": t_first_any,
+        "t_first_reasoning_chunk": t_first_reasoning,
+        "t_first_content_chunk": t_first_content,
+        "t_first_generated_chunk": t_first_generated,
         "t_last_chunk": t_last,
         "t_stream_end": raw.get("t_stream_end"),
         "chunk_count": raw.get("chunk_count", 0),
+        "reasoning_chunks": raw.get("reasoning_chunks", 0),
+        "content_chunks": raw.get("content_chunks", 0),
         "usage": usage,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
         "finish_reason": raw.get("finish_reason"),
+        "reasoning_chars": raw.get("reasoning_chars", 0),
+        "reasoning_excerpt": raw.get("reasoning_excerpt", ""),
         "content_chars": raw.get("content_chars", 0),
         "content_excerpt": raw.get("content_excerpt", ""),
+        "delta_fields_seen": raw.get("delta_fields_seen", []),
+        "unknown_delta_fields": raw.get("unknown_delta_fields", []),
+        "reasoning_fields_seen": raw.get("reasoning_fields_seen", []),
         "saw_done": raw.get("saw_done", False),
         "parse_errors": raw.get("parse_errors", 0),
         "headers_ms": headers_ms,
+        "headers_to_first_any_ms": headers_to_first_any_ms,
         "headers_to_first_content_ms": headers_to_first_content_ms,
+        "ttft_first_any_ms": ttft_first_any_ms,
+        "ttft_content_ms": ttft_content_ms,
         "ttft_ms": ttft_ms,
+        "ttft_first_token_ms": ttft_first_token_ms,
         "first_to_last_ms": first_to_last_ms,
         "total_ms": total_ms,
         "decode_tokens_per_s": decode_tokens_per_s,
@@ -147,22 +185,36 @@ def _failed_stream_row(error: str, **extra) -> dict:
         "t_sent": None,
         "t_headers": None,
         "t_first_chunk": None,
+        "t_first_any_chunk": None,
+        "t_first_reasoning_chunk": None,
         "t_first_content_chunk": None,
+        "t_first_generated_chunk": None,
         "t_last_chunk": None,
         "t_stream_end": None,
         "chunk_count": 0,
+        "reasoning_chunks": 0,
+        "content_chunks": 0,
         "usage": None,
         "prompt_tokens": None,
         "completion_tokens": None,
         "total_tokens": None,
         "finish_reason": None,
+        "reasoning_chars": 0,
+        "reasoning_excerpt": "",
         "content_chars": 0,
         "content_excerpt": "",
+        "delta_fields_seen": [],
+        "unknown_delta_fields": [],
+        "reasoning_fields_seen": [],
         "saw_done": False,
         "parse_errors": 0,
         "headers_ms": None,
+        "headers_to_first_any_ms": None,
         "headers_to_first_content_ms": None,
+        "ttft_first_any_ms": None,
+        "ttft_content_ms": None,
         "ttft_ms": None,
+        "ttft_first_token_ms": None,
         "first_to_last_ms": None,
         "total_ms": None,
         "decode_tokens_per_s": None,
@@ -171,11 +223,16 @@ def _failed_stream_row(error: str, **extra) -> dict:
 
 
 def run_stream_suite(
-    client: httpx.Client, url: str, model: str, repeat: int, label: str
+    client: httpx.Client,
+    url: str,
+    model: str,
+    repeat: int,
+    label: str,
+    max_tokens: int,
 ) -> dict:
     """E1: stream the same prompt repeatedly and report header/token gaps."""
     prompt = build_continue_prompt(E1_PROMPT_TOKENS)
-    payload = _stream_payload(model, prompt, E1_MAX_TOKENS)
+    payload = _stream_payload(model, prompt, max_tokens)
     requests = []
     for index in range(1, repeat + 1):
         raw = stream_chat(client, url, payload)
@@ -183,7 +240,7 @@ def run_stream_suite(
     return {
         "label": label,
         "prompt_approx_tokens": approx_token_count(prompt),
-        "max_tokens": E1_MAX_TOKENS,
+        "max_tokens": max_tokens,
         "requests": requests,
     }
 
@@ -401,10 +458,11 @@ def run_concurrency_suite(
     model: str,
     repeat: int,
     levels: list[int],
+    max_tokens: int,
 ) -> dict:
     """E3: run N simultaneous streams for each level and aggregate tokens/s."""
     prompt = build_continue_prompt(E3_PROMPT_TOKENS)
-    payload = _stream_payload(model, prompt, E3_MAX_TOKENS)
+    payload = _stream_payload(model, prompt, max_tokens)
     level_results = []
     for level in levels:
         batches = [
@@ -416,11 +474,17 @@ def run_concurrency_suite(
             for batch in batches
             if batch["aggregate_tokens_per_s"] is not None
         ]
-        ttfts = [
-            row["ttft_ms"]
+        ttfts_first_any = [
+            row["ttft_first_any_ms"]
             for batch in batches
             for row in batch["requests"]
-            if row.get("ttft_ms") is not None
+            if row.get("ttft_first_any_ms") is not None
+        ]
+        ttfts_content = [
+            row["ttft_content_ms"]
+            for batch in batches
+            for row in batch["requests"]
+            if row.get("ttft_content_ms") is not None
         ]
         decode_rates = [
             row["decode_tokens_per_s"]
@@ -436,13 +500,15 @@ def run_concurrency_suite(
                 "completed": sum(batch["completed"] for batch in batches),
                 "failed": sum(batch["failed"] for batch in batches),
                 "mean_aggregate_tokens_per_s": _mean(aggregate_rates),
-                "mean_ttft_ms": _mean(ttfts),
+                "mean_ttft_first_any_ms": _mean(ttfts_first_any),
+                "mean_ttft_content_ms": _mean(ttfts_content),
+                "mean_ttft_ms": _mean(ttfts_content),
                 "mean_decode_tokens_per_s": _mean(decode_rates),
             }
         )
     return {
         "prompt_approx_tokens": approx_token_count(prompt),
-        "max_tokens": E3_MAX_TOKENS,
+        "max_tokens": max_tokens,
         "levels": level_results,
     }
 
@@ -453,6 +519,7 @@ def run_length_suite(
     model: str,
     repeat: int,
     sizes: list[int],
+    max_tokens: int,
 ) -> dict:
     """E4: stream prompts of increasing target length to see latency scaling."""
     size_results = []
@@ -460,7 +527,7 @@ def run_length_suite(
         prompt = build_length_prompt(size)
         # WHY identical stream/max_tokens settings across sizes: prompt length
         # is the only variable when comparing TTFT and prompt tok/s.
-        payload = _stream_payload(model, prompt, E4_MAX_TOKENS)
+        payload = _stream_payload(model, prompt, max_tokens)
         requests = []
         for index in range(1, repeat + 1):
             raw = stream_chat(client, url, payload)
@@ -481,7 +548,7 @@ def run_length_suite(
                 "requests": requests,
             }
         )
-    return {"max_tokens": E4_MAX_TOKENS, "sizes": size_results}
+    return {"max_tokens": max_tokens, "sizes": size_results}
 
 
 def _classify_context(
@@ -568,7 +635,7 @@ def run_context_suite(
     }
 
 
-def _compat_cases(model: str) -> list[tuple[str, str, dict]]:
+def _compat_cases(model: str, max_tokens: int) -> list[tuple[str, str, dict]]:
     prompt = (
         build_synthetic_text(30) + "\n\nReply with one short sentence."
     )
@@ -579,7 +646,7 @@ def _compat_cases(model: str) -> list[tuple[str, str, dict]]:
         "messages": messages,
         "temperature": 0,
         "stream": False,
-        "max_tokens": E6_MAX_TOKENS,
+        "max_tokens": max_tokens,
     }
     stream_true = {
         "model": model,
@@ -587,7 +654,7 @@ def _compat_cases(model: str) -> list[tuple[str, str, dict]]:
         "temperature": 0,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "max_tokens": E6_MAX_TOKENS,
+        "max_tokens": max_tokens,
     }
 
     tool_messages = [
@@ -631,7 +698,7 @@ def _compat_cases(model: str) -> list[tuple[str, str, dict]]:
         ],
         "temperature": 0,
         "stream": False,
-        "max_tokens": E6_MAX_TOKENS,
+        "max_tokens": max_tokens,
     }
     return [
         ("stream_false", "stream:false", stream_false),
@@ -649,11 +716,15 @@ def _compat_cases(model: str) -> list[tuple[str, str, dict]]:
 
 
 def run_compat_suite(
-    client: httpx.Client, url: str, model: str, repeat: int
+    client: httpx.Client,
+    url: str,
+    model: str,
+    repeat: int,
+    max_tokens: int,
 ) -> dict:
     """E6: probe non-stream, stream_options, and null-content tool history."""
     cases = []
-    for case_name, description, payload in _compat_cases(model):
+    for case_name, description, payload in _compat_cases(model, max_tokens):
         rows = []
         for index in range(1, repeat + 1):
             if payload.get("stream") is True:
@@ -669,12 +740,22 @@ def run_compat_suite(
                         "usage_present": raw.get("usage") is not None,
                         "usage": raw.get("usage"),
                         "chunk_count": raw.get("chunk_count"),
+                        "reasoning_chunks": raw.get("reasoning_chunks"),
+                        "content_chunks": raw.get("content_chunks"),
                         "saw_done": raw.get("saw_done"),
+                        "reasoning_chars": raw.get("reasoning_chars"),
+                        "reasoning_excerpt": raw.get("reasoning_excerpt"),
                         "content_chars": raw.get("content_chars"),
                         "content_excerpt": raw.get("content_excerpt"),
+                        "delta_fields_seen": raw.get("delta_fields_seen"),
+                        "unknown_delta_fields": raw.get("unknown_delta_fields"),
                         "t_sent": raw.get("t_sent"),
                         "t_headers": raw.get("t_headers"),
                         "t_first_chunk": raw.get("t_first_chunk"),
+                        "t_first_any_chunk": raw.get("t_first_any_chunk"),
+                        "t_first_reasoning_chunk": raw.get(
+                            "t_first_reasoning_chunk"
+                        ),
                         "t_first_content_chunk": raw.get(
                             "t_first_content_chunk"
                         ),
@@ -697,6 +778,8 @@ def run_compat_suite(
                         "usage": raw.get("usage"),
                         "chunk_count": None,
                         "saw_done": None,
+                        "reasoning_chars": raw.get("reasoning_chars"),
+                        "reasoning_excerpt": raw.get("reasoning_excerpt"),
                         "content_chars": raw.get("content_chars"),
                         "content_excerpt": raw.get("content_excerpt"),
                         "t_sent": raw.get("t_sent"),
@@ -712,23 +795,31 @@ def run_compat_suite(
                 "requests": rows,
             }
         )
-    return {"max_tokens": E6_MAX_TOKENS, "cases": cases}
+    return {"max_tokens": max_tokens, "cases": cases}
 
 
 def run_maxtokens_suite(
-    client: httpx.Client, url: str, model: str, repeat: int
+    client: httpx.Client,
+    url: str,
+    model: str,
+    repeat: int,
+    max_tokens: int = E7_MAX_TOKENS,
 ) -> dict:
-    """E7: ask for a long answer with max_tokens=20, report completion usage."""
+    """E7: ask for a long answer with a small max_tokens cap, report usage.
+
+    For thinking models the cap can be consumed entirely by reasoning, leaving
+    content empty; ``content_empty_while_reasoning`` records that observation.
+    """
     prompt = build_long_answer_prompt()
-    # WHY a long-answer prompt with max_tokens=20 and stream:false: the answer
-    # is small enough to choke generation while usage.completion_tokens shows
-    # whether the backend honored the requested 20-token cap.
+    # WHY a long-answer prompt with a small max_tokens and stream:false: the
+    # answer is small enough to choke generation while usage.completion_tokens
+    # shows whether the backend honored the requested cap.
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0,
         "stream": False,
-        "max_tokens": E7_MAX_TOKENS,
+        "max_tokens": max_tokens,
     }
     requests = []
     for index in range(1, repeat + 1):
@@ -736,12 +827,25 @@ def run_maxtokens_suite(
         completion_tokens = usage_token(
             raw.get("usage"), "completion_tokens"
         )
+        content_chars = raw.get("content_chars")
+        reasoning_chars = raw.get("reasoning_chars")
+        content_empty = (
+            content_chars == 0 if isinstance(content_chars, int) else None
+        )
+        reasoning_nonempty = (
+            reasoning_chars > 0 if isinstance(reasoning_chars, int) else None
+        )
+        content_empty_while_reasoning = (
+            content_empty and reasoning_nonempty
+            if content_empty is not None and reasoning_nonempty is not None
+            else None
+        )
         requests.append(
             {
                 "repeat": index,
                 "status": raw.get("status"),
                 "error": raw.get("error"),
-                "requested_max_tokens": E7_MAX_TOKENS,
+                "requested_max_tokens": max_tokens,
                 "prompt_tokens": usage_token(
                     raw.get("usage"), "prompt_tokens"
                 ),
@@ -751,12 +855,20 @@ def run_maxtokens_suite(
                 ),
                 "finish_reason": raw.get("finish_reason"),
                 "within_requested_limit": (
-                    completion_tokens <= E7_MAX_TOKENS
+                    completion_tokens <= max_tokens
                     if completion_tokens is not None
                     else None
                 ),
-                "content_chars": raw.get("content_chars"),
+                "content_chars": content_chars,
+                "content_empty": content_empty,
+                "reasoning_chars": reasoning_chars,
+                "reasoning_nonempty": reasoning_nonempty,
+                "content_empty_while_reasoning": content_empty_while_reasoning,
+                "reasoning_field": raw.get("reasoning_field"),
                 "content_excerpt": raw.get("content_excerpt"),
+                "reasoning_excerpt": raw.get("reasoning_excerpt"),
+                "message_fields_seen": raw.get("message_fields_seen", []),
+                "unknown_message_fields": raw.get("unknown_message_fields", []),
                 "usage": raw.get("usage"),
                 "t_sent": raw.get("t_sent"),
                 "t_response": raw.get("t_response"),
@@ -767,7 +879,7 @@ def run_maxtokens_suite(
             }
         )
     return {
-        "requested_max_tokens": E7_MAX_TOKENS,
+        "requested_max_tokens": max_tokens,
         "prompt_approx_tokens": approx_token_count(prompt),
         "requests": requests,
     }

@@ -94,10 +94,12 @@ def _report_stream(environment: dict, data: dict) -> None:
         "prompt_tok (truth)",
         "completion_tok",
         "headers ms",
-        "headers->first content ms",
-        "TTFT ms",
+        "TTFT first-any ms",
+        "TTFT content ms",
         "total ms",
-        "chunks",
+        "reasoning chunks",
+        "content chunks",
+        "reasoning chars",
         "decode tok/s",
         "error",
     ]
@@ -111,21 +113,55 @@ def _report_stream(environment: dict, data: dict) -> None:
                 _int(row.get("prompt_tokens")),
                 _int(row.get("completion_tokens")),
                 _ms(row.get("headers_ms")),
-                _ms(row.get("headers_to_first_content_ms")),
-                _ms(row.get("ttft_ms")),
+                _ms(row.get("ttft_first_any_ms")),
+                _ms(row.get("ttft_content_ms")),
                 _ms(row.get("total_ms")),
-                _int(row.get("chunk_count")),
+                _int(row.get("reasoning_chunks")),
+                _int(row.get("content_chunks")),
+                _int(row.get("reasoning_chars")),
                 _rate(row.get("decode_tokens_per_s")),
                 _error(row.get("error")),
             ]
         )
     _table(headers, rows)
+    requests = data.get("requests", [])
+    delta_fields = sorted(
+        {
+            field
+            for row in requests
+            for field in (row.get("delta_fields_seen") or [])
+        }
+    )
+    unknown_delta_fields = sorted(
+        {
+            field
+            for row in requests
+            for field in (row.get("unknown_delta_fields") or [])
+        }
+    )
+    reasoning_fields = sorted(
+        {
+            field
+            for row in requests
+            for field in (row.get("reasoning_fields_seen") or [])
+        }
+    )
+    if delta_fields:
+        print("Delta fields seen: " + ", ".join(delta_fields))
+    if unknown_delta_fields:
+        print("Unknown delta fields seen: " + ", ".join(unknown_delta_fields))
+    if reasoning_fields:
+        print("Reasoning delta fields seen: " + ", ".join(reasoning_fields))
+    if delta_fields or unknown_delta_fields or reasoning_fields:
+        print()
     print(
         "Notes: prompt_tok is the backend's usage.prompt_tokens (truth). "
-        "headers ms = t_headers - t_sent; headers->first content ms = "
-        "t_first_content_chunk - t_headers; TTFT ms = t_first_content_chunk - "
-        "t_sent; decode tok/s = completion_tokens / (t_last_chunk - "
-        "t_first_content_chunk). Raw perf_counter values are in the JSON."
+        "TTFT first-any ms = t_first_any_chunk - t_sent; TTFT content ms = "
+        "t_first_content_chunk - t_sent. Decode tok/s = completion_tokens / "
+        "(t_last_chunk - first generated token), where the first generated "
+        "token is the earliest non-empty reasoning or content delta; "
+        "completion_tokens includes reasoning tokens. Raw perf_counter values "
+        "are in the JSON."
     )
     print()
 
@@ -210,7 +246,8 @@ def _report_concurrency(environment: dict, data: dict) -> None:
         "batches",
         "completed/total",
         "mean aggregate tok/s",
-        "mean TTFT ms",
+        "mean TTFT first-any ms",
+        "mean TTFT content ms",
         "mean decode tok/s",
     ]
     level_rows = []
@@ -221,7 +258,8 @@ def _report_concurrency(environment: dict, data: dict) -> None:
                 _int(len(level.get("batches", []))),
                 f"{_int(level.get('completed'))}/{_int(level.get('total_requests'))}",
                 _rate(level.get("mean_aggregate_tokens_per_s")),
-                _ms(level.get("mean_ttft_ms")),
+                _ms(level.get("mean_ttft_first_any_ms")),
+                _ms(level.get("mean_ttft_content_ms")),
                 _rate(level.get("mean_decode_tokens_per_s")),
             ]
         )
@@ -237,7 +275,8 @@ def _report_concurrency(environment: dict, data: dict) -> None:
         "prompt_tok",
         "completion_tok",
         "headers ms",
-        "TTFT ms",
+        "TTFT first-any ms",
+        "TTFT content ms",
         "decode ms",
         "total ms",
         "decode tok/s",
@@ -257,7 +296,8 @@ def _report_concurrency(environment: dict, data: dict) -> None:
                         _int(row.get("prompt_tokens")),
                         _int(row.get("completion_tokens")),
                         _ms(row.get("headers_ms")),
-                        _ms(row.get("ttft_ms")),
+                        _ms(row.get("ttft_first_any_ms")),
+                        _ms(row.get("ttft_content_ms")),
                         _ms(row.get("first_to_last_ms")),
                         _ms(row.get("total_ms")),
                         _rate(row.get("decode_tokens_per_s")),
@@ -267,9 +307,11 @@ def _report_concurrency(environment: dict, data: dict) -> None:
     _table(request_headers, request_rows)
     print(
         "Notes: per-request decode tok/s = completion_tokens / "
-        "(t_last_chunk - t_first_content_chunk). Per-level aggregate tok/s = "
-        "sum(completion_tokens in a repeat) / concurrent window (first t_sent to "
-        "last chunk), averaged over repeats. Raw numbers are in the JSON."
+        "(t_last_chunk - first generated token), where the first generated "
+        "token is the earliest non-empty reasoning or content delta. Per-level "
+        "aggregate tok/s = sum(completion_tokens in a repeat) / concurrent "
+        "window (first t_sent to last chunk), averaged over repeats. Raw "
+        "numbers are in the JSON."
     )
     print()
 
@@ -294,7 +336,8 @@ def _report_length(environment: dict, data: dict) -> None:
         "approx tok",
         "completion_tok",
         "headers ms",
-        "TTFT ms",
+        "TTFT first-any ms",
+        "TTFT content ms",
         "total ms",
         "prompt tok/s",
         "decode tok/s",
@@ -312,7 +355,8 @@ def _report_length(environment: dict, data: dict) -> None:
                     _int(row.get("prompt_approx_tokens")),
                     _int(row.get("completion_tokens")),
                     _ms(row.get("headers_ms")),
-                    _ms(row.get("ttft_ms")),
+                    _ms(row.get("ttft_first_any_ms")),
+                    _ms(row.get("ttft_content_ms")),
                     _ms(row.get("total_ms")),
                     _rate(row.get("prompt_tokens_per_s")),
                     _rate(row.get("decode_tokens_per_s")),
@@ -322,9 +366,10 @@ def _report_length(environment: dict, data: dict) -> None:
     _table(headers, rows)
     print(
         "Notes: prompt_tok is backend usage.prompt_tokens (truth). prompt tok/s = "
-        "prompt_tokens / TTFT seconds (includes prefill plus first-token decode); "
-        "decode tok/s = completion_tokens / (t_last_chunk - "
-        "t_first_content_chunk). Raw numbers are in the JSON."
+        "prompt_tokens / (first generated token - t_sent), where the first "
+        "generated token is the earliest non-empty reasoning or content delta "
+        "(falls back to first-any chunk). decode tok/s = completion_tokens / "
+        "(t_last_chunk - first generated token). Raw numbers are in the JSON."
     )
     print()
 
@@ -446,6 +491,8 @@ def _report_maxtokens(environment: dict, data: dict) -> None:
         "finish_reason",
         "within limit",
         "content chars",
+        "reasoning chars",
+        "content empty while reasoning",
         "elapsed ms",
         "error",
     ]
@@ -461,6 +508,8 @@ def _report_maxtokens(environment: dict, data: dict) -> None:
                 _text(row.get("finish_reason")),
                 _yes_no(row.get("within_requested_limit")),
                 _int(row.get("content_chars")),
+                _int(row.get("reasoning_chars")),
+                _yes_no(row.get("content_empty_while_reasoning")),
                 _ms(row.get("elapsed_ms")),
                 _error(row.get("error")),
             ]
@@ -469,13 +518,19 @@ def _report_maxtokens(environment: dict, data: dict) -> None:
     print(
         "Notes: completion_tokens is the backend's usage.completion_tokens for a "
         "request that asked for a long answer with max_tokens="
-        f"{_int(data.get('requested_max_tokens'))}. Raw numbers are in the JSON."
+        f"{_int(data.get('requested_max_tokens'))}. 'content empty while "
+        "reasoning' = content_chars is 0 and reasoning_chars > 0. Reasoning "
+        "excerpts and raw numbers are in the JSON."
     )
     print()
 
 
 def print_report(command: str, environment: dict, data: dict) -> None:
     """Print the markdown summary for an experiment to stdout."""
+    note = environment.get("note")
+    if note:
+        print(f"Note: {_text(note)}")
+        print()
     if command == "stream":
         _report_stream(environment, data)
     elif command == "usage":

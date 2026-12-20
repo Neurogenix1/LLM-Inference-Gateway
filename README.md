@@ -1,10 +1,12 @@
-# Ollama probe (Stage 4a research tooling)
+# Ollama probe (Stage 4a.1 research tooling)
 
 A small standalone CLI that measures a real Ollama server through its
 OpenAI-compatible `POST /v1/chat/completions` endpoint. It is **not** part of the
 gateway and sends all requests with `temperature: 0` and synthetic prompts made
 from repeated plain sentences. Prompt targets are approximate; the backend's
-own `usage.prompt_tokens` is always reported as the truth.
+own `usage.prompt_tokens` is always reported as the truth. Streaming timing is
+reasoning-aware: reasoning deltas (`reasoning` or `reasoning_content`) and
+content deltas are timed and counted separately.
 
 The tool needs Python 3.11+ and [uv](https://docs.astral.sh/uv/). The only
 required runtime dependency is `httpx`; `tokenizers` is optional for E2.
@@ -37,11 +39,18 @@ uv run probe stream --model $model --base-url http://127.0.0.1:11434 --repeat 3 
 ```
 
 - `--out results/` writes one JSON file per invocation; the same markdown
-  summary is printed to stdout.
+  summary is printed to stdout. `.gitignore` ignores `results/*.json`, so raw
+  JSON stays local while `results/SUMMARY-*.md` files can be committed.
 - `--repeat` defaults to 3 for every command. Use `--repeat 1` for an expensive
   E5 run or for a clean cold E1 measurement.
 - `--timeout` (seconds, default 180) is available for slow models; other
   command-specific flags are shown below.
+- `--note TEXT` is stored in the JSON `environment.note` and printed at the top
+  of the markdown summary.
+- `--max-tokens N` is available on commands that generate text (`stream`,
+  `concurrency`, `length`, `compat`) with default 1024 so thinking models can
+  finish. `maxtokens` also accepts `--max-tokens` but defaults to 20 to keep
+  E7's small-cap test. `usage` and `ctx` keep a fixed `max_tokens` of 1.
 - A failed request is recorded with its status and error and does not abort the
   remaining repeats or experiments. Check the `error` column and the JSON file.
 
@@ -97,11 +106,15 @@ ollama ps
 uv run probe stream --model $model --label warm --repeat 3 --out results/
 ```
 
-The JSON records raw `t_sent`, `t_headers`, `t_first_chunk`,
-`t_first_content_chunk`, `t_last_chunk`, and `t_stream_end` values. The table
-reports headers ms (`t_headers - t_sent`), headers→first content ms
-(`t_first_content_chunk - t_headers`), TTFT (`t_first_content_chunk - t_sent`),
-and decode tok/s from the backend's `completion_tokens`.
+The JSON records raw `t_sent`, `t_headers`, `t_first_any_chunk`,
+`t_first_reasoning_chunk`, `t_first_content_chunk`, `t_last_chunk`, and
+`t_stream_end` values, plus reasoning/content chunk counts and the delta field
+names seen. The table reports headers ms (`t_headers - t_sent`), TTFT
+first-any-chunk (`t_first_any_chunk - t_sent`), TTFT content-chunk
+(`t_first_content_chunk - t_sent`), reasoning vs content chunks, reasoning
+chars, and decode tok/s from the backend's `completion_tokens`. Any delta field
+name outside the known OpenAI/reasoning set is kept in `unknown_delta_fields`
+(and listed under the table when present).
 
 ### E2 — `usage` (prompt token usage vs our count)
 
@@ -127,10 +140,12 @@ approximate counts.
 ### E3 — `concurrency` (aggregate tokens/s per level)
 
 Sends N simultaneous streams of the same prompt per level (all released through
-a barrier), repeated `--repeat` times. Each request records TTFT and
-`decode tokens/s = completion_tokens / (t_last_chunk - t_first_content_chunk)`;
-each level reports aggregate tokens/s as total completion tokens divided by the
-concurrent window (first send to last chunk, averaged over repeats).
+a barrier), repeated `--repeat` times. Each request records both TTFT flavors
+and `decode tokens/s = completion_tokens / (t_last_chunk - first generated
+token)`, where the first generated token is the earliest non-empty reasoning or
+content delta; each level reports aggregate tokens/s as total completion tokens
+divided by the concurrent window (first send to last chunk, averaged over
+repeats). `--max-tokens` defaults to 1024.
 
 ```powershell
 uv run probe concurrency --model $model --levels 1,2,3,4 --repeat 3 --out results/
@@ -143,8 +158,10 @@ queue rather than running simultaneously.
 ### E4 — `length` (prompt length scaling)
 
 Streams prompts targeting several approximate lengths and reports backend
-`usage.prompt_tokens` as the truth, headers/TTFT/total timings, prompt tok/s
-(based on TTFT; includes prefill and first-token decode), and decode tok/s.
+`usage.prompt_tokens` as the truth, headers/total timings, both TTFT flavors,
+prompt tok/s (prompt_tokens divided by time from send to the first generated
+reasoning/content token, falling back to first-any chunk), and decode tok/s.
+`--max-tokens` defaults to 1024.
 
 ```powershell
 uv run probe length --model $model --sizes 100,500,1500,3000 --repeat 3 --out results/
@@ -171,17 +188,21 @@ Runs three requests and reports status and a short body excerpt for each:
 (a) `stream: false`; (b) `stream: true` with `stream_options`
 (`include_usage: true`); (c) a conversation with an assistant message whose
 `content` is null and that carries `tool_calls`, followed by a `tool` message
-(with a matching tool definition in the request).
+(with a matching tool definition in the request). `--max-tokens` defaults to
+1024.
 
 ```powershell
 uv run probe compat --model $model --repeat 3 --out results/
 ```
 
-### E7 — `maxtokens` (long answer with max_tokens=20)
+### E7 — `maxtokens` (long answer with a small max_tokens cap)
 
-Asks for a long, multi-paragraph answer while requesting `max_tokens: 20`, then
-reports the backend's `usage.completion_tokens` (plus `finish_reason` and
-whether it stayed within 20).
+Asks for a long, multi-paragraph answer while requesting `max_tokens` (default
+20; override with `--max-tokens N`), then reports the backend's
+`usage.completion_tokens` (plus `finish_reason` and whether it stayed within the
+cap). For thinking models it also reports `content_chars`, `reasoning_chars`,
+and `content_empty_while_reasoning` (content was empty while reasoning was
+non-empty).
 
 ```powershell
 uv run probe maxtokens --model $model --repeat 3 --out results/
@@ -204,7 +225,9 @@ under `--out`. The JSON has this shape:
     "base_url": "http://127.0.0.1:11434",
     "endpoint": "http://127.0.0.1:11434/v1/chat/completions",
     "repeat": 3,
-    "timestamp": "2026-12-20T12:00:00Z"
+    "timestamp": "2026-12-20T12:00:00Z",
+    "note": "...",
+    "max_tokens": 1024
   },
   "data": {
     "...": "raw timings, usage objects, derived numbers, and per-request errors"
@@ -217,20 +240,36 @@ can be compared within a run. Definitions:
 
 - `t_sent`: immediately before the HTTP request is sent; baseline for latency.
 - `t_headers`: when response headers arrive (streaming requests).
-- `t_first_chunk`: first parsed SSE JSON chunk (may only carry role metadata).
-- `t_first_content_chunk`: first SSE delta with non-empty content; the first
-  generated token delivered to the client.
+- `t_first_any_chunk`: first parsed SSE JSON chunk (may only carry role
+  metadata). `t_first_chunk` is kept as an alias.
+- `t_first_reasoning_chunk`: first SSE delta with non-empty `reasoning` or
+  `reasoning_content`.
+- `t_first_content_chunk`: first SSE delta with non-empty content.
+- `t_first_generated_chunk`: earliest of `t_first_reasoning_chunk` and
+  `t_first_content_chunk`; the first generated token.
 - `t_last_chunk`: the last parsed SSE JSON chunk (content, finish, or usage).
 - `t_stream_end`: after the stream iteration ends (EOF, `[DONE]`, or error).
 - `chunk_count`: number of parsed JSON SSE chunks (`[DONE]` is not counted).
-- `headers_to_first_content_ms = t_first_content_chunk - t_headers`.
-- `ttft_ms = t_first_content_chunk - t_sent` (streaming); for non-streaming
-  requests there is no first-token observation, only `elapsed_ms`.
-- `decode_tokens_per_s = completion_tokens / (t_last_chunk - t_first_content_chunk)`
-  using the backend's `usage.completion_tokens`.
+- `reasoning_chunks` / `content_chunks`: chunks carrying non-empty reasoning /
+  content deltas.
+- `delta_fields_seen`, `unknown_delta_fields`, `reasoning_fields_seen`: delta
+  key names observed, keys outside the known set, and which reasoning key
+  (`reasoning` or `reasoning_content`) carried text.
+- `ttft_first_any_ms = t_first_any_chunk - t_sent`.
+- `ttft_content_ms = t_first_content_chunk - t_sent` (legacy `ttft_ms` is kept
+  as an alias for this value). For non-streaming requests there is no
+  first-token observation, only `elapsed_ms`.
+- `decode_tokens_per_s = completion_tokens / (t_last_chunk - t_first_generated_chunk)`
+  using the backend's `usage.completion_tokens`, which includes reasoning
+  tokens.
+- `prompt_tokens_per_s = prompt_tokens / (t_first_generated_chunk - t_sent)`,
+  falling back to the first-any chunk if no generated token was observed.
 - E3 aggregate tokens/s: sum of `completion_tokens` across the batch divided by
   the concurrent window (minimum `t_sent` to maximum `t_last_chunk`, falling
   back to wall time if timings are missing).
+- Non-streaming `post_chat` also extracts `reasoning` / `reasoning_content`
+  from `choices[0].message` (`reasoning_chars`, `reasoning_excerpt`,
+  `reasoning_field`) and records message field names seen.
 
 `ollama list`, `ollama ps`, and server environment values are not captured by
 the tool; record them by hand as described above alongside each JSON file.

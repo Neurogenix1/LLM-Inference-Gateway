@@ -31,6 +31,8 @@ DEFAULT_REPEAT = 3
 DEFAULT_LEVELS = "1,2,3,4"
 DEFAULT_SIZES = "100,500,1500,3000"
 DEFAULT_CONTEXT_TARGET_TOKENS = 200_000
+DEFAULT_MAX_TOKENS = 1024
+DEFAULT_E7_MAX_TOKENS = 20
 
 EXPERIMENT_IDS = {
     "stream": "E1",
@@ -114,6 +116,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TIMEOUT_S,
         help=f"per-request HTTP timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})",
     )
+    common.add_argument(
+        "--note",
+        metavar="TEXT",
+        default=None,
+        help="free-form note stored in the JSON and shown in the summary",
+    )
 
     parser = argparse.ArgumentParser(
         prog="probe",
@@ -134,6 +142,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("cold", "warm"),
         default="warm",
         help="label this run cold or warm (default: warm); cold prints a reminder",
+    )
+    stream.add_argument(
+        "--max-tokens",
+        type=positive_int,
+        default=DEFAULT_MAX_TOKENS,
+        metavar="N",
+        help=f"max_tokens sent to the backend (default: {DEFAULT_MAX_TOKENS})",
     )
 
     usage = subparsers.add_parser(
@@ -162,6 +177,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_LEVELS,
         help=f"comma-separated concurrency levels (default: {DEFAULT_LEVELS})",
     )
+    concurrency.add_argument(
+        "--max-tokens",
+        type=positive_int,
+        default=DEFAULT_MAX_TOKENS,
+        metavar="N",
+        help=f"max_tokens sent to the backend (default: {DEFAULT_MAX_TOKENS})",
+    )
 
     length = subparsers.add_parser(
         "length",
@@ -173,6 +195,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=positive_int_list,
         default=DEFAULT_SIZES,
         help=f"comma-separated approximate prompt token sizes (default: {DEFAULT_SIZES})",
+    )
+    length.add_argument(
+        "--max-tokens",
+        type=positive_int,
+        default=DEFAULT_MAX_TOKENS,
+        metavar="N",
+        help=f"max_tokens sent to the backend (default: {DEFAULT_MAX_TOKENS})",
     )
 
     ctx = subparsers.add_parser(
@@ -190,15 +219,35 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    subparsers.add_parser(
+    compat = subparsers.add_parser(
         "compat",
         parents=[common],
         help="E6: stream:false, stream:true+stream_options, null content + tools",
     )
-    subparsers.add_parser(
+    compat.add_argument(
+        "--max-tokens",
+        type=positive_int,
+        default=DEFAULT_MAX_TOKENS,
+        metavar="N",
+        help=f"max_tokens sent to the backend (default: {DEFAULT_MAX_TOKENS})",
+    )
+    maxtokens = subparsers.add_parser(
         "maxtokens",
         parents=[common],
-        help="E7: long-answer request with max_tokens=20",
+        help=(
+            "E7: long-answer request with a small max_tokens cap "
+            f"(default: {DEFAULT_E7_MAX_TOKENS})"
+        ),
+    )
+    maxtokens.add_argument(
+        "--max-tokens",
+        type=positive_int,
+        default=DEFAULT_E7_MAX_TOKENS,
+        metavar="N",
+        help=(
+            "max_tokens cap sent to the backend "
+            f"(default: {DEFAULT_E7_MAX_TOKENS})"
+        ),
     )
     return parser
 
@@ -245,24 +294,35 @@ def build_environment(
         "probe_version": __version__,
         "temperature": 0,
         "timeout_s": args.timeout,
+        "note": args.note,
     }
     if args.command == "stream":
         environment["label"] = args.label
+        environment["max_tokens"] = args.max_tokens
     elif args.command == "usage":
         environment["tokenizer"] = args.tokenizer
     elif args.command == "concurrency":
         environment["levels"] = args.levels
+        environment["max_tokens"] = args.max_tokens
     elif args.command == "length":
         environment["sizes"] = args.sizes
+        environment["max_tokens"] = args.max_tokens
     elif args.command == "ctx":
         environment["target_tokens"] = args.target_tokens
+    elif args.command in ("compat", "maxtokens"):
+        environment["max_tokens"] = args.max_tokens
     return environment
 
 
 def run_experiment(args: argparse.Namespace, client, endpoint: str) -> dict:
     if args.command == "stream":
         return run_stream_suite(
-            client, endpoint, args.model, args.repeat, args.label
+            client,
+            endpoint,
+            args.model,
+            args.repeat,
+            args.label,
+            args.max_tokens,
         )
     if args.command == "usage":
         return run_usage_suite(
@@ -270,20 +330,34 @@ def run_experiment(args: argparse.Namespace, client, endpoint: str) -> dict:
         )
     if args.command == "concurrency":
         return run_concurrency_suite(
-            client, endpoint, args.model, args.repeat, args.levels
+            client,
+            endpoint,
+            args.model,
+            args.repeat,
+            args.levels,
+            args.max_tokens,
         )
     if args.command == "length":
         return run_length_suite(
-            client, endpoint, args.model, args.repeat, args.sizes
+            client,
+            endpoint,
+            args.model,
+            args.repeat,
+            args.sizes,
+            args.max_tokens,
         )
     if args.command == "ctx":
         return run_context_suite(
             client, endpoint, args.model, args.repeat, args.target_tokens
         )
     if args.command == "compat":
-        return run_compat_suite(client, endpoint, args.model, args.repeat)
+        return run_compat_suite(
+            client, endpoint, args.model, args.repeat, args.max_tokens
+        )
     if args.command == "maxtokens":
-        return run_maxtokens_suite(client, endpoint, args.model, args.repeat)
+        return run_maxtokens_suite(
+            client, endpoint, args.model, args.repeat, args.max_tokens
+        )
     raise AssertionError(f"unhandled command: {args.command}")
 
 

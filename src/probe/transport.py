@@ -17,6 +17,37 @@ DEFAULT_TIMEOUT_S = 180.0
 BODY_EXCERPT_CHARS = 500
 CONTENT_EXCERPT_CHARS = 160
 
+# Delta keys the OpenAI chat-completions streaming format defines or that
+# reasoning models commonly use. Anything else is kept as an "unknown" delta
+# field name so real backend shapes are visible in the JSON.
+KNOWN_DELTA_FIELDS = frozenset(
+    {
+        "role",
+        "content",
+        "reasoning",
+        "reasoning_content",
+        "tool_calls",
+        "function_call",
+        "refusal",
+        "audio",
+        "name",
+    }
+)
+KNOWN_MESSAGE_FIELDS = frozenset(
+    {
+        "role",
+        "content",
+        "reasoning",
+        "reasoning_content",
+        "tool_calls",
+        "function_call",
+        "refusal",
+        "audio",
+        "name",
+        "annotations",
+    }
+)
+
 
 def endpoint_url(base_url: str) -> str:
     """Build the chat completions URL from an Ollama root base URL."""
@@ -72,8 +103,14 @@ def stream_chat(client: httpx.Client, url: str, payload: dict) -> dict:
     """Send one streaming request and return raw timings plus parsed results.
 
     Recorded raw perf_counter values:
-      t_sent, t_headers, t_first_chunk, t_first_content_chunk, t_last_chunk,
+      t_sent, t_headers, t_first_any_chunk (alias t_first_chunk),
+      t_first_reasoning_chunk, t_first_content_chunk, t_last_chunk,
       t_stream_end.
+
+    Reasoning deltas are recognized in ``delta.reasoning`` or
+    ``delta.reasoning_content``. Reasoning and content chunk counts are kept
+    separately, and delta field names outside the known set are recorded in
+    ``unknown_delta_fields``.
     """
     result = {
         "status": None,
@@ -81,14 +118,23 @@ def stream_chat(client: httpx.Client, url: str, payload: dict) -> dict:
         "t_sent": None,
         "t_headers": None,
         "t_first_chunk": None,
+        "t_first_any_chunk": None,
+        "t_first_reasoning_chunk": None,
         "t_first_content_chunk": None,
         "t_last_chunk": None,
         "t_stream_end": None,
         "chunk_count": 0,
+        "reasoning_chunks": 0,
+        "content_chunks": 0,
         "usage": None,
         "finish_reason": None,
+        "reasoning_chars": 0,
+        "reasoning_excerpt": "",
         "content_chars": 0,
         "content_excerpt": "",
+        "delta_fields_seen": [],
+        "unknown_delta_fields": [],
+        "reasoning_fields_seen": [],
         "saw_done": False,
         "parse_errors": 0,
         "body_excerpt": "",
@@ -97,6 +143,10 @@ def stream_chat(client: httpx.Client, url: str, payload: dict) -> dict:
     raw_excerpt_parts: list[str] = []
     raw_excerpt_len = 0
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    delta_fields_seen: set[str] = set()
+    unknown_delta_fields: set[str] = set()
+    reasoning_fields_seen: set[str] = set()
 
     def handle_event(event_text: str, event_time: float) -> None:
         if event_text == "[DONE]":
@@ -111,8 +161,11 @@ def stream_chat(client: httpx.Client, url: str, payload: dict) -> dict:
             result["parse_errors"] += 1
             return
 
-        # WHY t_first_chunk: first parsed SSE JSON event (may only carry role
-        # metadata). It separates headers->first event from the first token.
+        # WHY t_first_any_chunk: first parsed SSE JSON event (may only carry
+        # role metadata). It separates headers->first event from the first
+        # generated token and is the "first-any-chunk" TTFT anchor.
+        if result["t_first_any_chunk"] is None:
+            result["t_first_any_chunk"] = event_time
         if result["t_first_chunk"] is None:
             result["t_first_chunk"] = event_time
         result["chunk_count"] += 1
@@ -130,14 +183,35 @@ def stream_chat(client: httpx.Client, url: str, payload: dict) -> dict:
             if isinstance(choice, dict):
                 delta = choice.get("delta")
                 text = ""
+                reasoning_text = ""
                 if isinstance(delta, dict):
+                    for key in delta:
+                        if isinstance(key, str):
+                            delta_fields_seen.add(key)
+                            if key not in KNOWN_DELTA_FIELDS:
+                                unknown_delta_fields.add(key)
                     text = _extract_text(delta.get("content"))
+                    for reasoning_key in ("reasoning", "reasoning_content"):
+                        part = _extract_text(delta.get(reasoning_key))
+                        if part:
+                            reasoning_fields_seen.add(reasoning_key)
+                            reasoning_text += part
+                if reasoning_text:
+                    # WHY t_first_reasoning_chunk: thinking models emit
+                    # reasoning before content; this marks the first generated
+                    # token when the backend streams reasoning first.
+                    if result["t_first_reasoning_chunk"] is None:
+                        result["t_first_reasoning_chunk"] = event_time
+                    result["reasoning_chunks"] += 1
+                    result["reasoning_chars"] += len(reasoning_text)
+                    if len(reasoning_parts) < 64:
+                        reasoning_parts.append(reasoning_text)
                 if text:
                     # WHY t_first_content_chunk: first non-empty content delta
-                    # is the first generated token actually delivered to the
-                    # client, so it anchors TTFT and the decode window.
+                    # is the first answer token delivered to the client.
                     if result["t_first_content_chunk"] is None:
                         result["t_first_content_chunk"] = event_time
+                    result["content_chunks"] += 1
                     result["content_chars"] += len(text)
                     if len(content_parts) < 64:
                         content_parts.append(text)
@@ -206,8 +280,15 @@ def stream_chat(client: httpx.Client, url: str, payload: dict) -> dict:
         # WHY t_stream_end: marks when reading finished (EOF, [DONE], or
         # error). The gap from t_last_chunk is trailing protocol/EOF overhead.
         result["t_stream_end"] = time.perf_counter()
+        result["delta_fields_seen"] = sorted(delta_fields_seen)
+        result["unknown_delta_fields"] = sorted(unknown_delta_fields)
+        result["reasoning_fields_seen"] = sorted(reasoning_fields_seen)
         if content_parts:
             result["content_excerpt"] = "".join(content_parts)[:CONTENT_EXCERPT_CHARS]
+        if reasoning_parts:
+            result["reasoning_excerpt"] = "".join(reasoning_parts)[
+                :CONTENT_EXCERPT_CHARS
+            ]
         if raw_excerpt_parts and not result["body_excerpt"]:
             result["body_excerpt"] = "".join(raw_excerpt_parts)[:BODY_EXCERPT_CHARS]
         if response is not None:
@@ -230,7 +311,12 @@ def post_chat(client: httpx.Client, url: str, payload: dict) -> dict:
         "usage": None,
         "content_chars": None,
         "content_excerpt": "",
+        "reasoning_chars": None,
+        "reasoning_excerpt": "",
+        "reasoning_field": None,
         "finish_reason": None,
+        "message_fields_seen": [],
+        "unknown_message_fields": [],
     }
     try:
         # Build/serialize before t_sent so prompt JSON serialization (large in
@@ -274,12 +360,33 @@ def post_chat(client: httpx.Client, url: str, payload: dict) -> dict:
             choice = choices[0]
             message = choice.get("message")
             if isinstance(message, dict):
+                result["message_fields_seen"] = sorted(
+                    key for key in message if isinstance(key, str)
+                )
+                result["unknown_message_fields"] = sorted(
+                    key
+                    for key in message
+                    if isinstance(key, str) and key not in KNOWN_MESSAGE_FIELDS
+                )
                 content = message.get("content")
                 if isinstance(content, str):
                     result["content_chars"] = len(content)
                     result["content_excerpt"] = content[:CONTENT_EXCERPT_CHARS]
                 elif content is None:
                     result["content_chars"] = 0
+                reasoning_parts = []
+                for reasoning_key in ("reasoning", "reasoning_content"):
+                    part = _extract_text(message.get(reasoning_key))
+                    if part:
+                        if result["reasoning_field"] is None:
+                            result["reasoning_field"] = reasoning_key
+                        reasoning_parts.append(part)
+                result["reasoning_chars"] = sum(
+                    len(part) for part in reasoning_parts
+                )
+                result["reasoning_excerpt"] = "".join(reasoning_parts)[
+                    :CONTENT_EXCERPT_CHARS
+                ]
             finish = choice.get("finish_reason")
             if isinstance(finish, str) and finish:
                 result["finish_reason"] = finish
