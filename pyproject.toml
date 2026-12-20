@@ -1,0 +1,23 @@
+[project]
+name = "probe"
+version = "0.1.0"
+description = "Research probe for an Ollama OpenAI-compatible backend (timings, usage, concurrency, limits)"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+tokenizers = [
+    "tokenizers>=0.20",
+]
+
+[project.scripts]
+probe = "probe.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/probe"]

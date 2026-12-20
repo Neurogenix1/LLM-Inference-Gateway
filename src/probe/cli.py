@@ -1,0 +1,357 @@
+"""Command-line entry point for the Ollama backend probe."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import __version__
+from .experiments import (
+    run_compat_suite,
+    run_concurrency_suite,
+    run_context_suite,
+    run_length_suite,
+    run_maxtokens_suite,
+    run_stream_suite,
+    run_usage_suite,
+)
+from .report import print_report
+from .transport import (
+    DEFAULT_BASE_URL,
+    DEFAULT_TIMEOUT_S,
+    endpoint_url,
+    make_client,
+)
+
+DEFAULT_REPEAT = 3
+DEFAULT_LEVELS = "1,2,3,4"
+DEFAULT_SIZES = "100,500,1500,3000"
+DEFAULT_CONTEXT_TARGET_TOKENS = 200_000
+
+EXPERIMENT_IDS = {
+    "stream": "E1",
+    "usage": "E2",
+    "concurrency": "E3",
+    "length": "E4",
+    "ctx": "E5",
+    "compat": "E6",
+    "maxtokens": "E7",
+}
+
+
+def positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return number
+
+
+def positive_float(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return number
+
+
+def positive_int_list(value: str) -> list[int]:
+    parts = [part.strip() for part in value.split(",")]
+    if not parts or any(not part for part in parts):
+        raise argparse.ArgumentTypeError(
+            "expected comma-separated positive integers, e.g. 1,2,3"
+        )
+    numbers = []
+    for part in parts:
+        try:
+            number = int(part)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid integer {part!r} in comma-separated list"
+            ) from exc
+        if number < 1:
+            raise argparse.ArgumentTypeError(
+                "all comma-separated values must be >= 1"
+            )
+        numbers.append(number)
+    return numbers
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--model",
+        required=True,
+        help="Ollama model name (passed as the request 'model')",
+    )
+    common.add_argument(
+        "--base-url",
+        default=DEFAULT_BASE_URL,
+        help=f"Ollama root URL (default: {DEFAULT_BASE_URL})",
+    )
+    common.add_argument(
+        "--repeat",
+        type=positive_int,
+        default=DEFAULT_REPEAT,
+        help=f"repeats per measurement (default: {DEFAULT_REPEAT})",
+    )
+    common.add_argument(
+        "--out",
+        default="results/",
+        help="directory for the JSON result file (default: results/)",
+    )
+    common.add_argument(
+        "--timeout",
+        type=positive_float,
+        default=DEFAULT_TIMEOUT_S,
+        help=f"per-request HTTP timeout in seconds (default: {DEFAULT_TIMEOUT_S:g})",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="probe",
+        description=(
+            "Measure a real Ollama OpenAI-compatible backend "
+            "(/v1/chat/completions) for gateway capacity planning."
+        ),
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    stream = subparsers.add_parser(
+        "stream",
+        parents=[common],
+        help="E1: header vs first-token timing, repeats (cold/warm label)",
+    )
+    stream.add_argument(
+        "--label",
+        choices=("cold", "warm"),
+        default="warm",
+        help="label this run cold or warm (default: warm); cold prints a reminder",
+    )
+
+    usage = subparsers.add_parser(
+        "usage",
+        parents=[common],
+        help="E2: backend usage.prompt_tokens vs our count for 1/3/6 messages",
+    )
+    usage.add_argument(
+        "--tokenizer",
+        metavar="PATH",
+        default=None,
+        help=(
+            "optional Hugging Face tokenizer.json for exact counts "
+            "(needs `uv run --extra tokenizers ...`)"
+        ),
+    )
+
+    concurrency = subparsers.add_parser(
+        "concurrency",
+        parents=[common],
+        help="E3: N simultaneous streams, per-request and aggregate tokens/s",
+    )
+    concurrency.add_argument(
+        "--levels",
+        type=positive_int_list,
+        default=DEFAULT_LEVELS,
+        help=f"comma-separated concurrency levels (default: {DEFAULT_LEVELS})",
+    )
+
+    length = subparsers.add_parser(
+        "length",
+        parents=[common],
+        help="E4: prompt-length scaling across target sizes",
+    )
+    length.add_argument(
+        "--sizes",
+        type=positive_int_list,
+        default=DEFAULT_SIZES,
+        help=f"comma-separated approximate prompt token sizes (default: {DEFAULT_SIZES})",
+    )
+
+    ctx = subparsers.add_parser(
+        "ctx",
+        parents=[common],
+        help="E5: oversized prompt - error, truncated, or works",
+    )
+    ctx.add_argument(
+        "--target-tokens",
+        type=positive_int,
+        default=DEFAULT_CONTEXT_TARGET_TOKENS,
+        help=(
+            "approximate prompt tokens to send, clearly above the model "
+            f"context (default: {DEFAULT_CONTEXT_TARGET_TOKENS})"
+        ),
+    )
+
+    subparsers.add_parser(
+        "compat",
+        parents=[common],
+        help="E6: stream:false, stream:true+stream_options, null content + tools",
+    )
+    subparsers.add_parser(
+        "maxtokens",
+        parents=[common],
+        help="E7: long-answer request with max_tokens=20",
+    )
+    return parser
+
+
+def print_reminder(label: str, model: str, repeat: int) -> None:
+    if label == "cold":
+        print(
+            "REMINDER (cold run): unload the model before starting, e.g. "
+            f"`ollama stop {model}` (or restart Ollama), and confirm `ollama ps` "
+            "does not list it."
+        )
+        print(
+            "  The first request then includes model load time; the label is "
+            "recorded in the JSON."
+        )
+        if repeat > 1:
+            print(
+                f"  NOTE: --repeat {repeat} sends the request {repeat} times; "
+                "repeat 1 can be cold while later repeats are warm. Use "
+                "--repeat 1 for a clean cold measurement."
+            )
+    else:
+        print(
+            "REMINDER (warm run): make sure the model is already loaded before "
+            "starting (run a warm-up request or a previous run; check "
+            "`ollama ps`)."
+        )
+        print(
+            "  Otherwise repeat 1 may still include model load time; the label "
+            "is recorded in the JSON."
+        )
+    print()
+
+
+def build_environment(
+    args: argparse.Namespace, timestamp: str, endpoint: str
+) -> dict:
+    environment = {
+        "model": args.model,
+        "base_url": args.base_url,
+        "endpoint": endpoint,
+        "repeat": args.repeat,
+        "timestamp": timestamp,
+        "probe_version": __version__,
+        "temperature": 0,
+        "timeout_s": args.timeout,
+    }
+    if args.command == "stream":
+        environment["label"] = args.label
+    elif args.command == "usage":
+        environment["tokenizer"] = args.tokenizer
+    elif args.command == "concurrency":
+        environment["levels"] = args.levels
+    elif args.command == "length":
+        environment["sizes"] = args.sizes
+    elif args.command == "ctx":
+        environment["target_tokens"] = args.target_tokens
+    return environment
+
+
+def run_experiment(args: argparse.Namespace, client, endpoint: str) -> dict:
+    if args.command == "stream":
+        return run_stream_suite(
+            client, endpoint, args.model, args.repeat, args.label
+        )
+    if args.command == "usage":
+        return run_usage_suite(
+            client, endpoint, args.model, args.repeat, args.tokenizer
+        )
+    if args.command == "concurrency":
+        return run_concurrency_suite(
+            client, endpoint, args.model, args.repeat, args.levels
+        )
+    if args.command == "length":
+        return run_length_suite(
+            client, endpoint, args.model, args.repeat, args.sizes
+        )
+    if args.command == "ctx":
+        return run_context_suite(
+            client, endpoint, args.model, args.repeat, args.target_tokens
+        )
+    if args.command == "compat":
+        return run_compat_suite(client, endpoint, args.model, args.repeat)
+    if args.command == "maxtokens":
+        return run_maxtokens_suite(client, endpoint, args.model, args.repeat)
+    raise AssertionError(f"unhandled command: {args.command}")
+
+
+def safe_filename_part(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-")
+    return cleaned or "model"
+
+
+def write_json(
+    payload: dict, out_dir: str, command: str, model: str, timestamp: str
+) -> tuple[Path | None, str | None]:
+    stamp = timestamp.replace("-", "").replace(":", "")
+    base = f"{command}-{safe_filename_part(model)}-{stamp}"
+    try:
+        directory = Path(out_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{base}.json"
+        suffix = 2
+        while path.exists():
+            path = directory / f"{base}-{suffix}.json"
+            suffix += 1
+        with path.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False, allow_nan=False)
+            handle.write("\n")
+        return path, None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    endpoint = endpoint_url(args.base_url)
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    environment = build_environment(args, timestamp, endpoint)
+
+    if args.command == "stream":
+        print_reminder(args.label, args.model, args.repeat)
+
+    max_connections = 100
+    if args.command == "concurrency":
+        max_connections = max(max_connections, max(args.levels))
+
+    with make_client(args.timeout, max_connections=max_connections) as client:
+        data = run_experiment(args, client, endpoint)
+
+    payload = {
+        "schema_version": 1,
+        "command": args.command,
+        "experiment": EXPERIMENT_IDS.get(args.command, args.command),
+        "timestamp": timestamp,
+        "environment": environment,
+        "data": data,
+    }
+    print_report(args.command, environment, data)
+
+    path, error = write_json(
+        payload, args.out, args.command, args.model, timestamp
+    )
+    if error is not None:
+        print(
+            f"WARNING: could not write JSON result to {args.out!r}: {error}",
+            file=sys.stderr,
+        )
+    elif path is not None:
+        print(f"JSON: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

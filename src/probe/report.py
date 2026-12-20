@@ -1,0 +1,494 @@
+"""Markdown summary tables printed to stdout for each probe experiment."""
+
+from __future__ import annotations
+
+
+def _text(value, limit: int | None = None) -> str:
+    if value is None:
+        return "-"
+    cleaned = " ".join(str(value).split())
+    if not cleaned:
+        return "-"
+    if limit is not None and len(cleaned) > limit:
+        return cleaned[: max(0, limit - 3)] + "..."
+    return cleaned
+
+
+def _num(value, digits: int = 1) -> str:
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _int(value) -> str:
+    if value is None:
+        return "-"
+    return str(value)
+
+
+def _ms(value) -> str:
+    return _num(value, 1)
+
+
+def _rate(value) -> str:
+    return _num(value, 2)
+
+
+def _ratio(value) -> str:
+    return _num(value, 3)
+
+
+def _yes_no(value) -> str:
+    if value is None:
+        return "-"
+    return "yes" if value else "no"
+
+
+def _error(value) -> str:
+    return _text(value, 90)
+
+
+def _cell(value) -> str:
+    return str(value).replace("|", "\\|")
+
+
+def _table(headers: list[str], rows: list[list]) -> None:
+    print("| " + " | ".join(headers) + " |")
+    print("| " + " | ".join("---" for _ in headers) + " |")
+    for row in rows:
+        print("| " + " | ".join(_cell(value) for value in row) + " |")
+    print()
+
+
+def _heading(environment: dict, experiment: str, title: str, extra: str = "") -> None:
+    suffix = f" ({extra})" if extra else ""
+    print(
+        f"## {experiment} {title} - model `{environment.get('model', '-')}`{suffix}"
+    )
+    print()
+
+
+def _report_stream(environment: dict, data: dict) -> None:
+    _heading(
+        environment,
+        "E1",
+        "stream",
+        f"label: {data.get('label', '-')}, repeat: {environment.get('repeat')}",
+    )
+    print(
+        f"Prompt approx tokens: {_int(data.get('prompt_approx_tokens'))}; "
+        f"max_tokens={_int(data.get('max_tokens'))}; temperature=0."
+    )
+    print()
+    headers = [
+        "repeat",
+        "label",
+        "status",
+        "prompt_tok (truth)",
+        "completion_tok",
+        "headers ms",
+        "headers->first content ms",
+        "TTFT ms",
+        "total ms",
+        "chunks",
+        "decode tok/s",
+        "error",
+    ]
+    rows = []
+    for row in data.get("requests", []):
+        rows.append(
+            [
+                _int(row.get("repeat")),
+                _text(row.get("label")),
+                _int(row.get("status")),
+                _int(row.get("prompt_tokens")),
+                _int(row.get("completion_tokens")),
+                _ms(row.get("headers_ms")),
+                _ms(row.get("headers_to_first_content_ms")),
+                _ms(row.get("ttft_ms")),
+                _ms(row.get("total_ms")),
+                _int(row.get("chunk_count")),
+                _rate(row.get("decode_tokens_per_s")),
+                _error(row.get("error")),
+            ]
+        )
+    _table(headers, rows)
+    print(
+        "Notes: prompt_tok is the backend's usage.prompt_tokens (truth). "
+        "headers ms = t_headers - t_sent; headers->first content ms = "
+        "t_first_content_chunk - t_headers; TTFT ms = t_first_content_chunk - "
+        "t_sent; decode tok/s = completion_tokens / (t_last_chunk - "
+        "t_first_content_chunk). Raw perf_counter values are in the JSON."
+    )
+    print()
+
+
+def _report_usage(environment: dict, data: dict) -> None:
+    _heading(
+        environment,
+        "E2",
+        "usage",
+        f"repeat: {environment.get('repeat')}",
+    )
+    print(
+        f"Each conversation message carries the same synthetic text "
+        f"(target ~{_int(data.get('message_target_tokens'))} tokens). "
+        "Approx count = sum(ceil(chars/4) + 4) over messages (gateway formula)."
+    )
+    if data.get("tokenizer_path"):
+        print(
+            "Tokenizer count = sum(tokenizer tokens without special tokens + 4) "
+            "per message (gateway formula)."
+        )
+    else:
+        print("No --tokenizer supplied; tokenizer columns are '-'.")
+    if data.get("tokenizer_error"):
+        print(f"Tokenizer note: {_text(data.get('tokenizer_error'), 300)}")
+    print()
+    headers = [
+        "msgs",
+        "repeat",
+        "status",
+        "backend prompt_tok (truth)",
+        "approx count",
+        "approx delta",
+        "approx delta/msg",
+        "tokenizer count",
+        "tok delta",
+        "tok delta/msg",
+        "error",
+    ]
+    rows = []
+    for row in data.get("requests", []):
+        rows.append(
+            [
+                _int(row.get("message_count")),
+                _int(row.get("repeat")),
+                _int(row.get("status")),
+                _int(row.get("prompt_tokens")),
+                _int(row.get("approx_prompt_tokens")),
+                _int(row.get("approx_difference")),
+                _num(row.get("approx_difference_per_message"), 2),
+                _int(row.get("tokenizer_prompt_tokens")),
+                _int(row.get("tokenizer_difference")),
+                _num(row.get("tokenizer_difference_per_message"), 2),
+                _error(row.get("error")),
+            ]
+        )
+    _table(headers, rows)
+    print(
+        "Notes: delta = backend prompt_tokens - our count; delta/msg = delta / "
+        "message_count. Backend usage.prompt_tokens is always the truth. Raw "
+        "numbers are in the JSON."
+    )
+    print()
+
+
+def _report_concurrency(environment: dict, data: dict) -> None:
+    _heading(
+        environment,
+        "E3",
+        "concurrency",
+        f"repeat: {environment.get('repeat')}, levels: {environment.get('levels')}",
+    )
+    print(
+        f"Same prompt for all streams (approx {_int(data.get('prompt_approx_tokens'))} "
+        f"tokens); max_tokens={_int(data.get('max_tokens'))}; temperature=0."
+    )
+    print()
+    print("### Per level")
+    print()
+    level_headers = [
+        "level",
+        "batches",
+        "completed/total",
+        "mean aggregate tok/s",
+        "mean TTFT ms",
+        "mean decode tok/s",
+    ]
+    level_rows = []
+    for level in data.get("levels", []):
+        level_rows.append(
+            [
+                _int(level.get("level")),
+                _int(len(level.get("batches", []))),
+                f"{_int(level.get('completed'))}/{_int(level.get('total_requests'))}",
+                _rate(level.get("mean_aggregate_tokens_per_s")),
+                _ms(level.get("mean_ttft_ms")),
+                _rate(level.get("mean_decode_tokens_per_s")),
+            ]
+        )
+    _table(level_headers, level_rows)
+
+    print("### Per request")
+    print()
+    request_headers = [
+        "level",
+        "rep",
+        "req",
+        "status",
+        "prompt_tok",
+        "completion_tok",
+        "headers ms",
+        "TTFT ms",
+        "decode ms",
+        "total ms",
+        "decode tok/s",
+        "error",
+    ]
+    request_rows = []
+    for level in data.get("levels", []):
+        level_value = _int(level.get("level"))
+        for batch in level.get("batches", []):
+            for row in batch.get("requests", []):
+                request_rows.append(
+                    [
+                        level_value,
+                        _int(batch.get("repeat")),
+                        _int(row.get("request_index")),
+                        _int(row.get("status")),
+                        _int(row.get("prompt_tokens")),
+                        _int(row.get("completion_tokens")),
+                        _ms(row.get("headers_ms")),
+                        _ms(row.get("ttft_ms")),
+                        _ms(row.get("first_to_last_ms")),
+                        _ms(row.get("total_ms")),
+                        _rate(row.get("decode_tokens_per_s")),
+                        _error(row.get("error")),
+                    ]
+                )
+    _table(request_headers, request_rows)
+    print(
+        "Notes: per-request decode tok/s = completion_tokens / "
+        "(t_last_chunk - t_first_content_chunk). Per-level aggregate tok/s = "
+        "sum(completion_tokens in a repeat) / concurrent window (first t_sent to "
+        "last chunk), averaged over repeats. Raw numbers are in the JSON."
+    )
+    print()
+
+
+def _report_length(environment: dict, data: dict) -> None:
+    _heading(
+        environment,
+        "E4",
+        "length",
+        f"repeat: {environment.get('repeat')}, sizes: {environment.get('sizes')}",
+    )
+    print(
+        f"Target prompt lengths are approximate; backend usage.prompt_tokens is "
+        f"the truth. max_tokens={_int(data.get('max_tokens'))}; temperature=0."
+    )
+    print()
+    headers = [
+        "target tok",
+        "repeat",
+        "status",
+        "prompt_tok (truth)",
+        "approx tok",
+        "completion_tok",
+        "headers ms",
+        "TTFT ms",
+        "total ms",
+        "prompt tok/s",
+        "decode tok/s",
+        "error",
+    ]
+    rows = []
+    for size in data.get("sizes", []):
+        for row in size.get("requests", []):
+            rows.append(
+                [
+                    _int(size.get("target_tokens")),
+                    _int(row.get("repeat")),
+                    _int(row.get("status")),
+                    _int(row.get("prompt_tokens")),
+                    _int(row.get("prompt_approx_tokens")),
+                    _int(row.get("completion_tokens")),
+                    _ms(row.get("headers_ms")),
+                    _ms(row.get("ttft_ms")),
+                    _ms(row.get("total_ms")),
+                    _rate(row.get("prompt_tokens_per_s")),
+                    _rate(row.get("decode_tokens_per_s")),
+                    _error(row.get("error")),
+                ]
+            )
+    _table(headers, rows)
+    print(
+        "Notes: prompt_tok is backend usage.prompt_tokens (truth). prompt tok/s = "
+        "prompt_tokens / TTFT seconds (includes prefill plus first-token decode); "
+        "decode tok/s = completion_tokens / (t_last_chunk - "
+        "t_first_content_chunk). Raw numbers are in the JSON."
+    )
+    print()
+
+
+def _report_context(environment: dict, data: dict) -> None:
+    _heading(
+        environment,
+        "E5",
+        "ctx",
+        f"repeat: {environment.get('repeat')}, target: {_int(data.get('target_tokens'))}",
+    )
+    print(
+        f"Sent prompt: {_int(data.get('sent_chars'))} chars, approx "
+        f"{_int(data.get('sent_approx_tokens'))} tokens. Outcome 'truncated' if "
+        f"backend usage.prompt_tokens < {_num(data.get('truncation_ratio_threshold'), 2)} "
+        "x sent approx tokens."
+    )
+    print()
+    headers = [
+        "repeat",
+        "status",
+        "outcome",
+        "sent chars",
+        "sent approx tok",
+        "backend prompt_tok (truth)",
+        "backend/sent ratio",
+        "error",
+    ]
+    rows = []
+    for row in data.get("requests", []):
+        rows.append(
+            [
+                _int(row.get("repeat")),
+                _int(row.get("status")),
+                _text(row.get("outcome")),
+                _int(row.get("sent_chars")),
+                _int(row.get("sent_approx_tokens")),
+                _int(row.get("backend_prompt_tokens")),
+                _ratio(row.get("prompt_ratio")),
+                _error(row.get("error")),
+            ]
+        )
+    _table(headers, rows)
+    print(
+        "Notes: outcomes are error (non-2xx/transport failure), truncated "
+        "(backend prompt_tokens far below the sent estimate), works (backend "
+        "prompt_tokens close to sent estimate), or unknown (no usage). Backend "
+        "usage.prompt_tokens is the truth. Raw numbers are in the JSON."
+    )
+    print()
+
+
+def _report_compat(environment: dict, data: dict) -> None:
+    _heading(
+        environment,
+        "E6",
+        "compat",
+        f"repeat: {environment.get('repeat')}",
+    )
+    print(
+        f"Three compatibility probes with temperature=0, "
+        f"max_tokens={_int(data.get('max_tokens'))}."
+    )
+    print()
+    headers = [
+        "case",
+        "description",
+        "repeat",
+        "status",
+        "ok",
+        "usage",
+        "chunks",
+        "error",
+        "body excerpt",
+    ]
+    rows = []
+    for case in data.get("cases", []):
+        for row in case.get("requests", []):
+            rows.append(
+                [
+                    _text(case.get("case")),
+                    _text(case.get("description"), 45),
+                    _int(row.get("repeat")),
+                    _int(row.get("status")),
+                    _yes_no(row.get("ok")),
+                    _yes_no(row.get("usage_present")),
+                    _int(row.get("chunk_count")),
+                    _error(row.get("error")),
+                    _text(row.get("body_excerpt"), 110),
+                ]
+            )
+    _table(headers, rows)
+    print(
+        "Notes: status and a short body excerpt are reported per probe. "
+        "Longer excerpts (up to 500 chars) and parsed usage are in the JSON."
+    )
+    print()
+
+
+def _report_maxtokens(environment: dict, data: dict) -> None:
+    _heading(
+        environment,
+        "E7",
+        "maxtokens",
+        f"repeat: {environment.get('repeat')}",
+    )
+    print(
+        f"Requested a long answer with max_tokens="
+        f"{_int(data.get('requested_max_tokens'))}; temperature=0. "
+        "completion_tokens comes from backend usage."
+    )
+    print()
+    headers = [
+        "repeat",
+        "status",
+        "completion_tokens",
+        "prompt_tokens",
+        "total_tokens",
+        "finish_reason",
+        "within limit",
+        "content chars",
+        "elapsed ms",
+        "error",
+    ]
+    rows = []
+    for row in data.get("requests", []):
+        rows.append(
+            [
+                _int(row.get("repeat")),
+                _int(row.get("status")),
+                _int(row.get("completion_tokens")),
+                _int(row.get("prompt_tokens")),
+                _int(row.get("total_tokens")),
+                _text(row.get("finish_reason")),
+                _yes_no(row.get("within_requested_limit")),
+                _int(row.get("content_chars")),
+                _ms(row.get("elapsed_ms")),
+                _error(row.get("error")),
+            ]
+        )
+    _table(headers, rows)
+    print(
+        "Notes: completion_tokens is the backend's usage.completion_tokens for a "
+        "request that asked for a long answer with max_tokens="
+        f"{_int(data.get('requested_max_tokens'))}. Raw numbers are in the JSON."
+    )
+    print()
+
+
+def print_report(command: str, environment: dict, data: dict) -> None:
+    """Print the markdown summary for an experiment to stdout."""
+    if command == "stream":
+        _report_stream(environment, data)
+    elif command == "usage":
+        _report_usage(environment, data)
+    elif command == "concurrency":
+        _report_concurrency(environment, data)
+    elif command == "length":
+        _report_length(environment, data)
+    elif command == "ctx":
+        _report_context(environment, data)
+    elif command == "compat":
+        _report_compat(environment, data)
+    elif command == "maxtokens":
+        _report_maxtokens(environment, data)
+    else:
+        print(f"Unknown command reported: {command}")
