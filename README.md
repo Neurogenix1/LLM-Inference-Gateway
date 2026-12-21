@@ -151,16 +151,23 @@ approximate counts.
 
 ### E3 — `concurrency` (aggregate tokens/s per level)
 
-Sends N simultaneous streams of the same prompt per level (all released through
-a barrier), repeated `--repeat` times. Each request records both TTFT flavors
-and `decode tokens/s = completion_tokens / (t_last_chunk - first generated
+Sends N simultaneous streams per level (all released through a barrier),
+repeated `--repeat` times. Each request records both TTFT flavors and
+`decode tokens/s = completion_tokens / (t_last_chunk - first generated
 token)`, where the first generated token is the earliest non-empty reasoning or
 content delta; each level reports aggregate tokens/s as total completion tokens
 divided by the concurrent window (first send to last chunk, averaged over
 repeats). `--max-tokens` defaults to 1024.
 
+`--vary-prompt` prepends a unique random token (`[vary-<hex>] `) to the start
+of every request prompt (including each stream in a concurrent batch), so
+concurrent or repeated prompts are true prefix-cache misses. Each request
+records `vary_token`, and its `prompt_approx_tokens`/`sent_chars` include the
+prefix.
+
 ```powershell
 uv run probe concurrency --model $model --levels 1,2,3,4 --repeat 3 --out results/
+uv run probe concurrency --model $model --levels 1,2 --repeat 3 --vary-prompt --out results/
 ```
 
 Note the `ollama ps` output and `OLLAMA_NUM_PARALLEL` value: if the server runs

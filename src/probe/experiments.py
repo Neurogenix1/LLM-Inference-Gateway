@@ -391,27 +391,47 @@ def run_usage_suite(
 def _concurrency_batch(
     client: httpx.Client,
     url: str,
-    payload: dict,
+    model: str,
+    base_prompt: str,
+    max_tokens: int,
     level: int,
     repeat_index: int,
+    vary_prompt: bool = False,
 ) -> dict:
     """Run `level` simultaneous streams, released together by a barrier."""
     barrier = threading.Barrier(level)
+    request_specs = []
+    for index in range(level):
+        vary_token = None
+        prefix = ""
+        if vary_prompt:
+            vary_token = secrets.token_hex(8)
+            prefix = f"[vary-{vary_token}] "
+        request_prompt = prefix + base_prompt
+        request_specs.append((index, vary_token, request_prompt))
 
-    def worker(index: int) -> dict:
+    def worker(index: int, vary_token: str | None, prompt: str) -> dict:
+        extra = {
+            "request_index": index,
+            "repeat": repeat_index,
+            "vary_token": vary_token,
+            "prompt_approx_tokens": approx_token_count(prompt),
+            "sent_chars": len(prompt),
+        }
         try:
+            # WHY per-request payload: with --vary-prompt every stream gets
+            # its own unique prefix so concurrent/repeated prompts cannot share
+            # a prefix-cache hit.
+            payload = _stream_payload(model, prompt, max_tokens)
             # WHY barrier: threads are submitted first and released together so
             # the N streams genuinely overlap instead of starting sequentially.
             barrier.wait(timeout=30.0)
             raw = stream_chat(client, url, payload)
-            return summarize_stream(
-                raw, request_index=index, repeat=repeat_index
-            )
+            return summarize_stream(raw, **extra)
         except Exception as exc:
             return _failed_stream_row(
                 f"{type(exc).__name__}: {exc}",
-                request_index=index,
-                repeat=repeat_index,
+                **extra,
             )
 
     # WHY wall_s: brackets pool submission through all workers finishing; the
@@ -419,7 +439,10 @@ def _concurrency_batch(
     # window when available, and wall_s is the fallback.
     wall_start = time.perf_counter()
     with ThreadPoolExecutor(max_workers=level) as pool:
-        futures = [pool.submit(worker, index) for index in range(level)]
+        futures = [
+            pool.submit(worker, index, vary_token, prompt)
+            for index, vary_token, prompt in request_specs
+        ]
         requests = [future.result() for future in futures]
     wall_end = time.perf_counter()
     wall_s = wall_end - wall_start
@@ -484,14 +507,29 @@ def run_concurrency_suite(
     repeat: int,
     levels: list[int],
     max_tokens: int,
+    vary_prompt: bool = False,
 ) -> dict:
-    """E3: run N simultaneous streams for each level and aggregate tokens/s."""
-    prompt = build_continue_prompt(E3_PROMPT_TOKENS)
-    payload = _stream_payload(model, prompt, max_tokens)
+    """E3: run N simultaneous streams for each level and aggregate tokens/s.
+
+    With vary_prompt, every stream prompt starts with a unique random token
+    so concurrent/repeated prompts cannot hit the backend prefix cache.
+    """
+    base_prompt = build_continue_prompt(E3_PROMPT_TOKENS)
+    base_approx = approx_token_count(base_prompt)
+    base_chars = len(base_prompt)
     level_results = []
     for level in levels:
         batches = [
-            _concurrency_batch(client, url, payload, level, index)
+            _concurrency_batch(
+                client,
+                url,
+                model,
+                base_prompt,
+                max_tokens,
+                level,
+                index,
+                vary_prompt,
+            )
             for index in range(1, repeat + 1)
         ]
         aggregate_rates = [
@@ -532,8 +570,10 @@ def run_concurrency_suite(
             }
         )
     return {
-        "prompt_approx_tokens": approx_token_count(prompt),
+        "prompt_approx_tokens": base_approx,
+        "prompt_sent_chars": base_chars,
         "max_tokens": max_tokens,
+        "vary_prompt": vary_prompt,
         "levels": level_results,
     }
 

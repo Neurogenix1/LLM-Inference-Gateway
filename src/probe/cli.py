@@ -199,6 +199,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=f"max_tokens sent to the backend (default: {DEFAULT_MAX_TOKENS})",
     )
+    concurrency.add_argument(
+        "--vary-prompt",
+        action="store_true",
+        help=(
+            "prepend a unique random token to the start of every request "
+            "prompt so concurrent/repeated prompts cannot hit the prefix cache"
+        ),
+    )
 
     length = subparsers.add_parser(
         "length",
@@ -401,6 +409,7 @@ def build_environment(
     elif args.command == "concurrency":
         environment["levels"] = args.levels
         environment["max_tokens"] = args.max_tokens
+        environment["vary_prompt"] = args.vary_prompt
     elif args.command == "length":
         environment["sizes"] = args.sizes
         environment["max_tokens"] = args.max_tokens
@@ -442,6 +451,7 @@ def run_experiment(args: argparse.Namespace, client, endpoint: str) -> dict:
             args.repeat,
             args.levels,
             args.max_tokens,
+            args.vary_prompt,
         )
     if args.command == "length":
         return run_length_suite(

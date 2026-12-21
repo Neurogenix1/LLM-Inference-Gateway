@@ -237,10 +237,21 @@ def _report_concurrency(environment: dict, data: dict) -> None:
         "concurrency",
         f"repeat: {environment.get('repeat')}, levels: {environment.get('levels')}",
     )
-    print(
-        f"Same prompt for all streams (approx {_int(data.get('prompt_approx_tokens'))} "
-        f"tokens); max_tokens={_int(data.get('max_tokens'))}; temperature=0."
-    )
+    if data.get("vary_prompt"):
+        print(
+            f"Base prompt for all streams (approx "
+            f"{_int(data.get('prompt_approx_tokens'))} tokens, "
+            f"{_int(data.get('prompt_sent_chars'))} chars); each stream prepends "
+            "a unique random token ([vary-<hex>] ), so prompts vary per "
+            f"request; max_tokens={_int(data.get('max_tokens'))}; "
+            "temperature=0."
+        )
+    else:
+        print(
+            f"Same prompt for all streams (approx "
+            f"{_int(data.get('prompt_approx_tokens'))} tokens); "
+            f"max_tokens={_int(data.get('max_tokens'))}; temperature=0."
+        )
     print()
     print("### Per level")
     print()
@@ -274,8 +285,11 @@ def _report_concurrency(environment: dict, data: dict) -> None:
         "level",
         "rep",
         "req",
+        "vary token",
         "status",
         "prompt_tok",
+        "approx tok",
+        "sent chars",
         "completion_tok",
         "headers ms",
         "TTFT first-any ms",
@@ -295,8 +309,11 @@ def _report_concurrency(environment: dict, data: dict) -> None:
                         level_value,
                         _int(batch.get("repeat")),
                         _int(row.get("request_index")),
+                        _text(row.get("vary_token")),
                         _int(row.get("status")),
                         _int(row.get("prompt_tokens")),
+                        _int(row.get("prompt_approx_tokens")),
+                        _int(row.get("sent_chars")),
                         _int(row.get("completion_tokens")),
                         _ms(row.get("headers_ms")),
                         _ms(row.get("ttft_first_any_ms")),
@@ -308,6 +325,12 @@ def _report_concurrency(environment: dict, data: dict) -> None:
                     ]
                 )
     _table(request_headers, request_rows)
+    if data.get("vary_prompt"):
+        print(
+            "Prefix-cache variation: every request prompt starts with a unique "
+            "random token ([vary-<hex>] ); per-request approx tok and sent "
+            "chars include the prefix; see vary_token in the JSON."
+        )
     print(
         "Notes: per-request decode tok/s = completion_tokens / "
         "(t_last_chunk - first generated token), where the first generated "
