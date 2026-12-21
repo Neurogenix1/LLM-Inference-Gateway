@@ -1,0 +1,167 @@
+pub mod config;
+pub mod stats;
+mod stream;
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use tokio::net::TcpListener;
+
+pub use config::Config;
+use stats::{Stats, StatsSnapshot};
+
+#[derive(Clone)]
+struct MockState {
+    stats: Arc<Stats>,
+    config: Arc<Config>,
+    next_id: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatMessage {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionRequest {
+    #[serde(default)]
+    model: Option<String>,
+    /// Used only to report `usage.prompt_tokens`: the number of
+    /// whitespace-separated words across all message contents.
+    #[serde(default)]
+    messages: Option<Vec<ChatMessage>>,
+    #[serde(default)]
+    token_delay_ms: Option<u64>,
+    #[serde(default)]
+    token_count: Option<usize>,
+    /// Accepted as an OpenAI-style fallback when `token_count` is omitted.
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    /// Fault injection: wait this long before sending response headers.
+    #[serde(default)]
+    header_delay_ms: Option<u64>,
+    /// Fault injection: emit this many tokens, then stop sending data while
+    /// keeping the response connection open.
+    #[serde(default)]
+    stall_after_tokens: Option<usize>,
+    /// Fault injection: return this HTTP status code instead of 200. The
+    /// normal SSE body (tokens, usage chunk, `[DONE]`) is still streamed.
+    #[serde(default)]
+    status_code: Option<u16>,
+}
+
+pub fn router(config: Config) -> Router {
+    let state = MockState {
+        stats: Arc::new(Stats::new()),
+        config: Arc::new(config),
+        next_id: Arc::new(AtomicU64::new(0)),
+    };
+
+    Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/stats", get(get_stats))
+        .with_state(state)
+}
+
+async fn chat_completions(
+    State(state): State<MockState>,
+    Json(request): Json<ChatCompletionRequest>,
+) -> Response {
+    // Enter the concurrency count before building the response, then move the
+    // guard into the stream. The count is released only when the stream ends
+    // or the body is dropped because the caller disconnected.
+    let guard = state.stats.enter();
+
+    // Fault injection: delay headers while the guard is already held. If the
+    // caller gives up during this sleep, dropping this handler future drops the
+    // guard too, so /stats `current` does not stay elevated.
+    let header_delay = Duration::from_millis(request.header_delay_ms.unwrap_or(0));
+    if !header_delay.is_zero() {
+        tokio::time::sleep(header_delay).await;
+    }
+
+    let token_delay = Duration::from_millis(
+        request
+            .token_delay_ms
+            .unwrap_or(state.config.default_token_delay_ms),
+    );
+    let token_count = request
+        .token_count
+        .or(request.max_tokens)
+        .unwrap_or(state.config.default_token_count);
+    let model = request.model.unwrap_or_else(|| "mock-model".to_string());
+    let prompt_tokens: u64 = request
+        .messages
+        .iter()
+        .flatten()
+        .filter_map(|message| message.content.as_deref())
+        .map(|content| content.split_whitespace().count() as u64)
+        .sum();
+
+    let id_number = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let id = format!("chatcmpl-mock-{id_number}");
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+
+    let body_stream = stream::completion_stream(
+        guard,
+        stream::CompletionSpec {
+            id,
+            model,
+            created,
+            token_delay,
+            token_count,
+            prompt_tokens,
+            stall_after_tokens: request.stall_after_tokens,
+        },
+    );
+
+    let status = request
+        .status_code
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::OK);
+
+    let mut response = Response::new(Body::from_stream(body_stream));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+async fn get_stats(State(state): State<MockState>) -> Json<StatsSnapshot> {
+    Json(state.stats.snapshot())
+}
+
+pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let listener = TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+
+    tracing::info!(
+        %local_addr,
+        default_token_delay_ms = config.default_token_delay_ms,
+        default_token_count = config.default_token_count,
+        "mock-backend listening"
+    );
+
+    let app = router(config);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
