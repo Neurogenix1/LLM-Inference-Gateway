@@ -33,6 +33,10 @@ impl Drop for TestServer {
     }
 }
 
+type CapturedRequests = Arc<Mutex<Vec<Value>>>;
+type GatedCaptureState = (CapturedRequests, Arc<tokio::sync::Notify>);
+type GatedCapturingBackend = (TestServer, CapturedRequests, Arc<tokio::sync::Notify>);
+
 async fn spawn_mock(config: MockConfig) -> TestServer {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -390,6 +394,44 @@ async fn spawn_capturing_backend() -> (TestServer, Arc<Mutex<Vec<Value>>>) {
         let _ = axum::serve(listener, app).await;
     });
     (TestServer { addr, task }, captured)
+}
+
+async fn gated_capture_request(
+    axum::extract::State((captured, gate)): axum::extract::State<GatedCaptureState>,
+    axum::Json(body): axum::Json<Value>,
+) -> impl axum::response::IntoResponse {
+    captured.lock().expect("capture lock").push(body);
+    // Hold response headers until the test has inspected the in-flight token
+    // reservation, avoiding timing-dependent sleeps.
+    gate.notified().await;
+    (
+        [("content-type", "text/event-stream")],
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok \"}}]}\n\ndata: [DONE]\n\n",
+    )
+}
+
+/// Backend that accepts any JSON body, records it, and waits for the test to
+/// release the response headers. Used when the mock backend's typed message
+/// shape (string-only content) would reject a valid OpenAI content array.
+async fn spawn_gated_capturing_backend() -> GatedCapturingBackend {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind gated capturing backend");
+    let addr = listener
+        .local_addr()
+        .expect("gated capturing backend address");
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(gated_capture_request),
+        )
+        .with_state((captured.clone(), gate.clone()));
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (TestServer { addr, task }, captured, gate)
 }
 
 async fn get_json(client: &Client, url: &str) -> Value {
@@ -1858,6 +1900,15 @@ async fn invalid_json_and_invalid_requests_return_400_without_taking_permits() {
         json!({"model": "mock-model", "stream": true}),
         json!({"model": "mock-model", "messages": "not-an-array"}),
         json!({"model": "mock-model", "messages": [{"role": "user"}]}),
+        json!({"model": "mock-model", "messages": [{"role": "user", "content": null}]}),
+        json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": [{"type": "text"}]}]
+        }),
+        json!({
+            "model": "mock-model",
+            "messages": [{"role": "assistant", "content": null, "tool_calls": "not-an-array"}]
+        }),
         json!({
             "model": "mock-model",
             "messages": [{"role": "user", "content": "hi"}],
@@ -2473,6 +2524,232 @@ async fn tools_definition_tokens_are_added_to_prompt_reservation() {
     assert_eq!(
         metrics["reservation_waste_total"].as_i64(),
         Some(expected_reservation as i64 - 12)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tool_call_messages_with_null_or_missing_content_are_accepted_and_counted() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            max_concurrent: 2,
+            max_queue: 2,
+            token_budget: 1000,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    let body = json!({
+        "model": "mock-model",
+        "messages": [
+            { "role": "user", "content": "hello world" },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": r#"{"city":"Paris"}"#
+                    }
+                }]
+            },
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "arguments": r#"{"id":42}"#
+                    }
+                }]
+            }
+        ],
+        "stream": true,
+        "token_delay_ms": 100,
+        "token_count": 10,
+        "max_tokens": 100
+    });
+    let request = spawn_body_request(&client, &url, body);
+
+    // ApproxCounter exact prompt count:
+    //   per-message overhead: 3 * 4 = 12
+    //   "hello world": ceil(11/4) = 3
+    //   "get_weather": ceil(11/4) = 3
+    //   {"city":"Paris"}: ceil(16/4) = 4
+    //   "lookup": ceil(6/4) = 2
+    //   {"id":42}: ceil(9/4) = 3
+    // prompt_tokens = 27; reservation = 27 + max_tokens(100) = 127.
+    let expected_prompt = 27u64;
+    let expected_reservation = expected_prompt + 100;
+    let held = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["in_flight"] == 1
+            && metrics["tokens_reserved"].as_u64() == Some(expected_reservation)
+    })
+    .await;
+    assert_eq!(
+        held["tokens_available"].as_u64(),
+        Some(1000 - expected_reservation)
+    );
+    assert_eq!(held["queued"], 0);
+
+    let (status, response_body) = request.await.expect("request task");
+    assert_eq!(status, StatusCode::OK);
+    assert!(response_body.contains("data: [DONE]"));
+
+    let metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(metrics["tokens_reserved"], 0);
+    assert_eq!(metrics["tokens_available"], 1000);
+    assert_eq!(metrics["usage_missing_total"], 0);
+    assert_eq!(metrics["prompt_estimate_error_count"], 1);
+    // Mock usage counts only the user's two words; null/missing content
+    // contributes zero there.
+    assert_eq!(
+        metrics["prompt_estimate_error_sum"].as_i64(),
+        Some((expected_prompt - 2) as i64)
+    );
+    assert_eq!(
+        metrics["prompt_estimate_error_abs_sum"].as_u64(),
+        Some(expected_prompt - 2)
+    );
+    // Reservation 127; actual usage = 2 prompt + 10 completion tokens.
+    assert_eq!(
+        metrics["reservation_waste_total"].as_i64(),
+        Some(expected_reservation as i64 - 12)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn content_array_text_parts_are_accepted_and_counted() {
+    let (backend, captured, gate) = spawn_gated_capturing_backend().await;
+    let gateway = spawn_gateway_with_settings(
+        backend.addr,
+        GatewaySettings {
+            max_concurrent: 2,
+            max_queue: 2,
+            token_budget: 1000,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    let body = json!({
+        "model": "mock-model",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "hello" },
+                { "type": "text", "text": "world" }
+            ]
+        }],
+        "stream": true,
+        "max_tokens": 10
+    });
+    let request = spawn_body_request(&client, &url, body.clone());
+
+    // ApproxCounter exact prompt count:
+    //   per-message overhead: 4
+    //   "hello": ceil(5/4) = 2
+    //   "world": ceil(5/4) = 2
+    // prompt_tokens = 8; reservation = 8 + max_tokens(10) = 18.
+    // Each text part is counted separately: concatenating "helloworld" would
+    // yield ceil(10/4) = 3 instead of 4.
+    let held = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["in_flight"] == 1 && metrics["tokens_reserved"].as_u64() == Some(18)
+    })
+    .await;
+    assert_eq!(held["tokens_available"].as_u64(), Some(1000 - 18));
+
+    gate.notify_one();
+    let (status, response_body) = request.await.expect("request task");
+    assert_eq!(status, StatusCode::OK);
+    assert!(response_body.contains("data: [DONE]"));
+
+    {
+        let captured = captured.lock().expect("capture lock");
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0]["messages"][0]["content"], body["messages"][0]["content"],
+            "content array must be forwarded unchanged"
+        );
+    }
+
+    let metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(metrics["tokens_reserved"], 0);
+    assert_eq!(metrics["tokens_available"], 1000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn image_url_content_part_is_rejected_with_invalid_request() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            token_budget: 1000,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    let body = json!({
+        "model": "mock-model",
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "describe this image" },
+                {
+                    "type": "image_url",
+                    "image_url": { "url": "https://example.test/image.png" }
+                }
+            ]
+        }],
+        "stream": true
+    });
+    let (status, response_body) = send_body(&client, &url, &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_str(&response_body).expect("400 body should be JSON");
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(error["error"]["code"], "invalid_request");
+    let message = error["error"]["message"]
+        .as_str()
+        .expect("error message should be a string");
+    assert!(
+        message.contains("image_url"),
+        "message should name the unsupported part type: {message}"
+    );
+    assert!(
+        message.contains("text"),
+        "message should say only text parts are supported: {message}"
+    );
+
+    let metrics = get_json(&client, &gateway.url("/metrics")).await;
+    assert_eq!(metrics["in_flight"], 0);
+    assert_eq!(metrics["queued"], 0);
+    assert_eq!(metrics["rejected_total"], 0);
+    assert_eq!(metrics["oversize_rejected_total"], 0);
+    assert_eq!(outcome_sum(&metrics), 0);
+    assert_eq!(metrics["tokens_reserved"], 0);
+    assert_eq!(metrics["tokens_available"], 1000);
+    let stats = get_json(&client, &mock.url("/stats")).await;
+    assert_eq!(
+        stats["max_observed"], 0,
+        "an unsupported content part must not reach the backend"
     );
 }
 

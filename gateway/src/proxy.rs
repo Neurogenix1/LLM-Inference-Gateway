@@ -79,15 +79,11 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         return invalid_request_response("`messages` must be an array.");
     };
 
-    let mut contents = Vec::with_capacity(messages.len());
-    for message in messages {
-        let Some(content) = message.get("content").and_then(Value::as_str) else {
-            return invalid_request_response(
-                "Each message must be an object with string `content`.",
-            );
-        };
-        contents.push(content.to_string());
-    }
+    let message_count = messages.len();
+    let prompt_texts = match collect_prompt_texts(messages) {
+        Ok(texts) => texts,
+        Err(message) => return invalid_request_response(&message),
+    };
 
     // output_cap = request `max_tokens` if present, else `max_completion_tokens`
     // if present, else the configured default, always clamped to
@@ -163,11 +159,10 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     // streams while counting, so it is offloaded to the blocking pool.
     let token_counter = state.token_counter.clone();
     let overhead = state.config.per_message_overhead;
-    let message_count = contents.len();
     let prompt_tokens = match tokio::task::spawn_blocking(move || {
         let mut total = overhead.saturating_mul(message_count);
-        for content in &contents {
-            total = total.saturating_add(token_counter.count(content));
+        for text in &prompt_texts {
+            total = total.saturating_add(token_counter.count(text));
         }
         if let Some(tools) = &tools {
             // Count the compact JSON serialization of the tools array without
@@ -305,6 +300,97 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;
     response
+}
+
+/// Collects the individual strings that contribute to `prompt_tokens`.
+///
+/// Each string is counted separately, matching the existing per-message
+/// counting: string content, each supported content-array `text` part, and
+/// each tool call's function name and arguments string. Unsupported content
+/// part types are rejected instead of silently under-counting tokens.
+fn collect_prompt_texts(messages: &[Value]) -> Result<Vec<String>, String> {
+    let mut texts = Vec::with_capacity(messages.len());
+
+    for (message_index, message) in messages.iter().enumerate() {
+        let Some(object) = message.as_object() else {
+            return Err(format!("`messages[{message_index}]` must be an object."));
+        };
+
+        let tool_calls = match object.get("tool_calls") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(calls)) => Some(calls.as_slice()),
+            Some(_) => {
+                return Err(format!(
+                    "`messages[{message_index}].tool_calls` must be an array when present."
+                ));
+            }
+        };
+
+        match object.get("content") {
+            Some(Value::String(content)) => texts.push(content.clone()),
+            Some(Value::Array(parts)) => {
+                for (part_index, part) in parts.iter().enumerate() {
+                    let Some(part) = part.as_object() else {
+                        return Err(format!(
+                            "`messages[{message_index}].content[{part_index}]` must be an object."
+                        ));
+                    };
+                    let part_type = part.get("type").and_then(Value::as_str);
+                    if part_type != Some("text") {
+                        let found = part_type.unwrap_or("missing");
+                        return Err(format!(
+                            "Unsupported content part type `{found}` in `messages[{message_index}].content[{part_index}]`; only `text` parts are supported."
+                        ));
+                    }
+                    let Some(text) = part.get("text").and_then(Value::as_str) else {
+                        return Err(format!(
+                            "`messages[{message_index}].content[{part_index}]` with type `text` must have a string `text` field."
+                        ));
+                    };
+                    texts.push(text.to_string());
+                }
+            }
+            // WHY: OpenAI assistant tool-call messages may set content to null
+            // or omit it entirely. Their prompt contribution is the tool call
+            // function names/arguments below; per-message overhead still
+            // applies to this message.
+            Some(Value::Null) | None if tool_calls.is_some() => {}
+            Some(_) | None => {
+                return Err(format!(
+                    "`messages[{message_index}].content` must be a string or an array of `text` parts (null or missing content is only allowed when `tool_calls` is present)."
+                ));
+            }
+        }
+
+        if let Some(calls) = tool_calls {
+            for (call_index, call) in calls.iter().enumerate() {
+                let Some(call) = call.as_object() else {
+                    return Err(format!(
+                        "`messages[{message_index}].tool_calls[{call_index}]` must be an object."
+                    ));
+                };
+                let Some(function) = call.get("function").and_then(Value::as_object) else {
+                    return Err(format!(
+                        "`messages[{message_index}].tool_calls[{call_index}].function` must be an object."
+                    ));
+                };
+                let Some(name) = function.get("name").and_then(Value::as_str) else {
+                    return Err(format!(
+                        "`messages[{message_index}].tool_calls[{call_index}].function.name` must be a string."
+                    ));
+                };
+                let Some(arguments) = function.get("arguments").and_then(Value::as_str) else {
+                    return Err(format!(
+                        "`messages[{message_index}].tool_calls[{call_index}].function.arguments` must be a string."
+                    ));
+                };
+                texts.push(name.to_string());
+                texts.push(arguments.to_string());
+            }
+        }
+    }
+
+    Ok(texts)
 }
 
 enum BodyReadError {

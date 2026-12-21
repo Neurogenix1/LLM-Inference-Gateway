@@ -127,12 +127,24 @@ impl SchedulerState {
     }
 
     /// Returns one slot and `reservation` tokens to the free capacity.
-    pub fn release(&mut self, reservation: u32) {
-        let reservation = self.normalize_reservation(reservation);
-        self.free_slots += 1;
-        self.free_tokens += u64::from(reservation);
+    ///
+    /// Returns `false` when either counter had to be clamped to its configured
+    /// total, which indicates a double release or accounting bug. WHY clamp in
+    /// all builds: a stray extra release must not corrupt the capacity
+    /// invariant in production; the actor logs the `false` return at error
+    /// level so the bug is still visible. The debug assertions still guard the
+    /// invariant at entry while developing and testing.
+    pub fn release(&mut self, reservation: u32) -> bool {
         debug_assert!(self.free_slots <= self.total_slots);
         debug_assert!(self.free_tokens <= u64::from(self.token_budget));
+
+        let reservation = self.normalize_reservation(reservation);
+        let next_slots = self.free_slots.saturating_add(1);
+        let next_tokens = self.free_tokens.saturating_add(u64::from(reservation));
+        let clamped = next_slots > self.total_slots || next_tokens > u64::from(self.token_budget);
+        self.free_slots = next_slots.min(self.total_slots);
+        self.free_tokens = next_tokens.min(u64::from(self.token_budget));
+        !clamped
     }
 
     /// Removes a waiter if it is still queued. Returns true when one was
@@ -312,6 +324,26 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_never_grants_past_an_aged_unfit_waiter() {
+        let base = Instant::now();
+        let aging = Duration::from_millis(100);
+        let mut state = SchedulerState::new(2, 1000, 8, aging);
+        assert_eq!(state.submit(1, 800, base), SubmitResult::Granted);
+        assert_eq!(state.submit(2, 200, base), SubmitResult::Granted);
+        assert_eq!(state.submit(3, 400, base), SubmitResult::Queued);
+        assert_eq!(state.submit(4, 100, base), SubmitResult::Queued);
+
+        state.release(200);
+        // At 150ms waiter 3 is an aged, unfit barrier; waiter 4 fits in the
+        // free 200 tokens but must not be granted past it.
+        let granted = dispatch_with_invariants(&mut state, at(base, 150));
+        assert!(granted.is_empty());
+        assert_eq!(state.waiting_len(), 2);
+        assert_eq!(state.free_slots(), 1);
+        assert_eq!(state.free_tokens(), 200);
+    }
+
+    #[test]
     fn starvation_bound_head_is_granted_within_bounded_events_once_aged() {
         let base = Instant::now();
         let aging_ms = 100u64;
@@ -482,10 +514,37 @@ mod tests {
         assert_eq!(state.submit(1, u32::MAX, base), SubmitResult::Granted);
         assert_eq!(state.free_tokens(), 0);
         assert_eq!(state.submit(2, u32::MAX, base), SubmitResult::QueueFull);
-        state.release(u32::MAX);
+        assert!(state.release(u32::MAX));
         assert_eq!(state.free_slots(), 1);
         assert_eq!(state.free_tokens(), 0);
         assert_eq!(state.submit(3, u32::MAX, base), SubmitResult::Granted);
+    }
+
+    #[test]
+    fn release_clamps_to_configured_totals_and_reports_clamping() {
+        let base = Instant::now();
+
+        // A valid release succeeds and restores the configured totals.
+        let mut state = SchedulerState::new(2, 1000, 4, Duration::ZERO);
+        assert_eq!(state.submit(1, 600, base), SubmitResult::Granted);
+        assert_eq!(state.free_slots(), 1);
+        assert_eq!(state.free_tokens(), 400);
+        assert!(state.release(600));
+        assert_eq!(state.free_slots(), 2);
+        assert_eq!(state.free_tokens(), 1000);
+
+        // Releasing again clamps both counters instead of overflowing them and
+        // reports that clamping happened.
+        assert!(!state.release(600));
+        assert_eq!(state.free_slots(), 2);
+        assert_eq!(state.free_tokens(), 1000);
+
+        // Token-only clamping also returns false and preserves the invariant.
+        let mut token_clamp = SchedulerState::new(2, 1000, 4, Duration::ZERO);
+        assert_eq!(token_clamp.submit(1, 600, base), SubmitResult::Granted);
+        assert!(!token_clamp.release(700));
+        assert_eq!(token_clamp.free_slots(), 2);
+        assert_eq!(token_clamp.free_tokens(), 1000);
     }
 
     struct Rng(u64);
@@ -521,6 +580,58 @@ mod tests {
             budget,
             "granted-but-unreleased tokens + free tokens must equal budget"
         );
+    }
+
+    /// Work-conserving invariant: after `dispatch(now)`, every waiter that
+    /// still fits must be behind an earlier aged waiter that does not fit (a
+    /// barrier). WHY: the scheduler must never leave capacity idle while a
+    /// fitting waiter exists, except behind the anti-starvation barrier.
+    fn assert_work_conserving_after_dispatch(state: &SchedulerState, now: Instant) {
+        for (index, waiter) in state.waiting.iter().enumerate() {
+            if !state.fits(waiter.reservation) {
+                continue;
+            }
+            let has_earlier_barrier = state
+                .waiting
+                .iter()
+                .take(index)
+                .any(|earlier| state.is_aged(earlier, now) && !state.fits(earlier.reservation));
+            assert!(
+                has_earlier_barrier,
+                "waiter {} fits after dispatch but is not behind an aged unfit barrier; waiting: {:?}",
+                waiter.id, state.waiting
+            );
+        }
+    }
+
+    /// Runs one dispatch and checks the work-conserving and barrier-ordering
+    /// invariants around it. A grant must never jump past an aged waiter that
+    /// did not fit at the moment dispatch started.
+    fn dispatch_with_invariants(state: &mut SchedulerState, now: Instant) -> Vec<u64> {
+        let pre_dispatch: Vec<Waiter> = state.waiting.iter().copied().collect();
+        let first_aged_unfit = state
+            .waiting
+            .iter()
+            .position(|waiter| state.is_aged(waiter, now) && !state.fits(waiter.reservation));
+
+        let granted = state.dispatch(now);
+
+        if let Some(barrier_index) = first_aged_unfit {
+            let barrier_id = pre_dispatch[barrier_index].id;
+            for granted_id in &granted {
+                let granted_index = pre_dispatch
+                    .iter()
+                    .position(|waiter| waiter.id == *granted_id)
+                    .expect("granted waiter must have been waiting before dispatch");
+                assert!(
+                    granted_index < barrier_index,
+                    "dispatch granted waiter {granted_id} past aged unfit waiter {barrier_id}"
+                );
+            }
+        }
+
+        assert_work_conserving_after_dispatch(state, now);
+        granted
     }
 
     fn run_invariant_sequence(
@@ -594,7 +705,7 @@ mod tests {
                     "cancel must report exactly whether the id was queued"
                 );
             } else {
-                let granted = state.dispatch(now);
+                let granted = dispatch_with_invariants(&mut state, now);
                 for id in granted {
                     let reservation = waiting_reservations
                         .remove(&id)

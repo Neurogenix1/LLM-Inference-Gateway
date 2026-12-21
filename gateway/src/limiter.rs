@@ -56,6 +56,10 @@ pub struct Limiter {
     queue_wait_timeout: Duration,
     metrics: Arc<Metrics>,
     next_id: AtomicU64,
+    /// Test-only handle used to stop the actor and exercise `/healthz`
+    /// liveness behavior without exposing production shutdown control.
+    #[cfg(test)]
+    actor: tokio::task::AbortHandle,
 }
 
 impl Limiter {
@@ -89,14 +93,61 @@ impl Limiter {
     ) -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
         let state = SchedulerState::new(max_concurrent, token_budget, max_queue, aging);
-        tokio::spawn(run_actor(receiver, state, metrics.clone()));
+        let actor = tokio::spawn(run_actor(receiver, state, metrics.clone()));
+        #[cfg(test)]
+        let actor_abort = actor.abort_handle();
+        // WHY a monitor task: the actor owns all scheduler capacity, so an
+        // unexpected exit or panic would otherwise silently turn every future
+        // admission into `LimiterError::Closed`. Logging at error level makes
+        // that failure visible to operators.
+        tokio::spawn(async move {
+            match actor.await {
+                Ok(()) => tracing::error!(
+                    "scheduler actor exited; scheduler commands can no longer be processed"
+                ),
+                Err(error) if error.is_panic() => {
+                    let panic = error.into_panic();
+                    let message = if let Some(message) = panic.downcast_ref::<&'static str>() {
+                        *message
+                    } else if let Some(message) = panic.downcast_ref::<String>() {
+                        message.as_str()
+                    } else {
+                        "non-string panic payload"
+                    };
+                    tracing::error!(
+                        panic = %message,
+                        "scheduler actor panicked; scheduler commands can no longer be processed"
+                    );
+                }
+                Err(error) => tracing::error!(
+                    %error,
+                    "scheduler actor task stopped; scheduler commands can no longer be processed"
+                ),
+            }
+        });
         Self {
             commands,
             token_budget,
             queue_wait_timeout,
             metrics,
             next_id: AtomicU64::new(1),
+            #[cfg(test)]
+            actor: actor_abort,
         }
+    }
+
+    /// Returns true while the scheduler actor can still receive commands.
+    pub fn is_alive(&self) -> bool {
+        // The unbounded sender is closed exactly when the actor drops its
+        // receiver, which happens on normal exit or panic unwinding.
+        !self.commands.is_closed()
+    }
+
+    /// Test-only hook that stops the scheduler actor so tests can exercise
+    /// liveness reporting without exposing shutdown control in production.
+    #[cfg(test)]
+    pub(crate) fn stop_actor_for_test(&self) {
+        self.actor.abort();
     }
 
     /// Acquires a slot without reserving any tokens (slot-only path).
@@ -359,7 +410,7 @@ async fn run_actor(
                 }
             }
             Command::Release { reservation } => {
-                state.release(reservation);
+                release_capacity(&mut state, reservation);
             }
         }
 
@@ -375,6 +426,20 @@ async fn run_actor(
             &metrics,
             &mut reported_skipped_ahead,
             &mut reported_aged_barriers,
+        );
+    }
+}
+
+/// Releases capacity and logs at error level if the scheduler had to clamp a
+/// double release. WHY: the clamp keeps the scheduler invariant intact, while
+/// the error log preserves visibility into the accounting bug.
+fn release_capacity(state: &mut SchedulerState, reservation: u32) {
+    if !state.release(reservation) {
+        tracing::error!(
+            reservation,
+            free_slots = state.free_slots(),
+            free_tokens = state.free_tokens(),
+            "scheduler release exceeded configured capacity and was clamped"
         );
     }
 }
@@ -395,7 +460,7 @@ fn deliver_grant(
     metrics: &Metrics,
 ) {
     if reply.is_closed() {
-        state.release(reservation);
+        release_capacity(state, reservation);
         return;
     }
     let grant = Grant::new(reservation, release_sender);
@@ -444,7 +509,7 @@ fn dispatch_waiters(
             metrics.dec_queued();
             let wait = now.saturating_duration_since(waiter.enqueued_at);
             if waiter.reply.is_closed() {
-                state.release(waiter.reservation);
+                release_capacity(state, waiter.reservation);
                 capacity_returned = true;
                 continue;
             }

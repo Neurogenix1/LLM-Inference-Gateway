@@ -1,4 +1,4 @@
-# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 — LLM Inference Gateway notes
+# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 — LLM Inference Gateway notes
 
 ## Structure
 
@@ -8,16 +8,19 @@ gateway/
   src/config.rs                 env parsing and validation
   src/tokens.rs                 TokenCounter, ApproxCounter, HfTokenCounter
   src/scheduler.rs              pure scheduler core (no async/locking): wait queue,
-                                skip-ahead + aging barrier, capacity invariants
+                                skip-ahead + aging barrier, clamped release, capacity,
+                                work-conserving, and barrier invariants
   src/limiter.rs                single scheduler actor over unbounded mpsc, Grant,
-                                SlotPermit, CancelGuard, wait timeout
+                                SlotPermit, CancelGuard, wait timeout, liveness and
+                                actor-exit/panic error logging
   src/metrics.rs                atomic counters/gauges, SlotOutcome, queue timeout and
                                 scheduler metrics, JSON snapshot
-  src/proxy.rs                  body buffering/validation, token counting incl. tools,
-                                max_tokens rewriting, forwarding, header/idle timeouts,
-                                GuardedStream, usage tracker, upstream status classification,
-                                errors
-  src/lib.rs                    AppState, router, serve()
+  src/proxy.rs                  body buffering/validation, OpenAI message handling
+                                (tool_calls, content arrays), token counting incl.
+                                tools, max_tokens rewriting, forwarding, header/idle
+                                timeouts, GuardedStream, usage tracker, upstream status
+                                classification, errors
+  src/lib.rs                    AppState, router, serve(), honest /healthz
   src/main.rs                   gateway binary
   tests/acceptance.rs           integration tests against the real routers
 mock-backend/
@@ -90,7 +93,10 @@ emits the usage chunk unconditionally.
 Endpoints:
 
 - `POST /v1/chat/completions` — buffered/validated request, streamed passthrough.
-- `GET /healthz` — `{"status":"ok"}`.
+- `GET /healthz` — honest scheduler liveness: `200 {"status":"ok"}` while the
+  limiter actor can receive commands; `503
+  {"status":"unavailable","reason":"scheduler_stopped"}` once the actor has
+  stopped or panicked.
 - `GET /metrics` — JSON snapshot with the fields listed under Metrics below.
 - Mock `GET /stats` — `{"current":0,"max_observed":0}` (high-water mark since start).
 
@@ -105,8 +111,18 @@ Endpoints:
   logs a warning and falls back to the approximate count.
 - `ApproxCounter` is `ceil(chars / 4)` (Unicode characters, not UTF-8 bytes)
   and is used when `TOKENIZER_PATH` is unset.
-- Prompt tokens = `sum(counter.count(message.content)) +
-  PER_MESSAGE_OVERHEAD * message_count`.
+- Prompt tokens = `PER_MESSAGE_OVERHEAD * message_count` plus the token count
+  of every prompt string, each counted separately:
+  - string message `content`;
+  - each content-array part with `type: "text"` (its `text` string);
+  - each tool call's `function.name` and `function.arguments` string.
+  A message with `tool_calls` may have `content: null` or omit `content`
+  entirely: it is accepted as empty text (the per-message overhead still
+  applies) and its tool-call strings are counted. Other messages still require
+  string or array content. Content arrays with any non-`text` part (for
+  example `image_url`) are rejected with 400 `invalid_request` and a clear
+  message rather than silently under-counted. All of these strings, plus the
+  optional `tools` JSON below, are counted in the same `spawn_blocking` task.
 - If the request has a `tools` array, the token count of its compact JSON
   serialization (`serde_json::to_string`) is added to `prompt_tokens` with no
   per-message overhead. Non-array `tools` values are ignored for counting and
@@ -123,11 +139,13 @@ Endpoints:
   1 MiB) before any permit is taken. Exceeding the limit returns 413 JSON with
   `error.type = "invalid_request_error"`, `error.code = "body_too_large"`.
   Invalid JSON, a non-object body, missing/non-array `messages`, a message
-  without string `content`, or an invalid `max_tokens` /
-  `max_completion_tokens` returns 400 JSON with `error.code = "invalid_request"`.
-  Both output-limit fields must be positive integers when present and non-null;
-  `null` is treated as absent. These 400s take no permits and do not touch
-  `oversize_rejected_total`.
+  whose content is neither a string nor an array (except tool-call messages
+  with `tool_calls` and `content: null`/missing), an unsupported content part
+  type (such as `image_url`), a malformed tool-call entry, or an invalid
+  `max_tokens` / `max_completion_tokens` returns 400 JSON with
+  `error.code = "invalid_request"`. Both output-limit fields must be positive
+  integers when present and non-null; `null` is treated as absent. These 400s
+  take no permits and do not touch `oversize_rejected_total`.
 - `output_cap = max_tokens` if present (and non-null), else
   `max_completion_tokens` if present (and non-null), else
   `DEFAULT_MAX_OUTPUT_TOKENS`, always clamped to `MAX_OUTPUT_TOKENS`.
@@ -215,6 +233,12 @@ Endpoints:
   otherwise enqueue if `waiting.len() < max_queue`, else `QueueFull`. Immediate
   admission while others wait counts as one skipped-ahead grant. `max_queue = 0`
   falls out naturally from `waiting.len() < max_queue`.
+- **`release(reservation) -> bool` double-release guard:** keeps debug
+  assertions on the capacity invariant at entry, and in ALL builds clamps
+  `free_slots` and `free_tokens` to their configured totals (`total_slots`,
+  `token_budget`) and returns `false` when either clamp happened. WHY: a stray
+  extra release must never corrupt scheduler capacity in production; the
+  limiter actor logs `tracing::error!` whenever `release` returns `false`.
 - **`dispatch(now)` — aging as backfill with a barrier:** walk the wait queue in
   FIFO order. If a waiter fits, grant it, deduct one slot and its reservation
   from free capacity, and continue. If a waiter does not fit and is aged
@@ -243,7 +267,11 @@ Endpoints:
   commands correspond to in-flight/waiting requests. After every command the
   actor mirrors the core's cumulative counters into metrics and runs `dispatch`
   until no more grants can be made. The actor owns the `queued` gauge: +1 on
-  enqueue, -1 on grant or cancel.
+  enqueue, -1 on grant or cancel. `Limiter::is_alive()` is
+  `!commands.is_closed()`: true while the actor can still receive commands,
+  false once its receiver is dropped on exit or panic. A monitor task awaits
+  the actor's `JoinHandle` and logs at `tracing::error!` if the actor exits,
+  panics (including the panic message), or is stopped/cancelled.
 - **Grant delivery and races:** before sending a grant through the oneshot the
   actor checks `reply.is_closed()`. WHY: the waiter may have timed out or
   disconnected after submitting; if the receiver is already gone, the actor
@@ -266,6 +294,30 @@ Endpoints:
   counted in `in_flight`/`tokens_reserved` before the previous holder is
   subtracted. The exactly-one-outcome rule is unchanged (unclassified drops
   after admission record `Cancelled`).
+
+## Stage 3.5 hardening
+
+- **Work-conserving + barrier invariants:** the scheduler unit tests check,
+  after every `dispatch(now)` in every pseudo-random invariant sequence, that
+  every remaining waiter either does not fit or has an EARLIER aged waiter that
+  does not fit (a barrier). WHY: capacity must never sit idle while a fitting
+  waiter exists, except behind the anti-starvation barrier. The same helper
+  also asserts that no grant jumps past an aged unfit waiter.
+- **Honest `/healthz`:** `Limiter::is_alive()` reflects whether the actor can
+  receive commands. `/healthz` returns 200 `{"status":"ok"}` when alive and 503
+  `{"status":"unavailable","reason":"scheduler_stopped"}` when dead, so a
+  running HTTP server with a dead scheduler is not reported healthy. Actor
+  task exits and panics are logged at error level. A `#[cfg(test)]` abort hook
+  on `Limiter` lets the unit test stop the actor and verify both health
+  responses without exposing shutdown control in production.
+- **OpenAI message handling:** assistant tool-call messages may omit `content`
+  or set it to `null` (empty text, overhead still counted). String content and
+  content arrays are accepted; array parts must have `type: "text"` with a
+  string `text`, and any other part type (e.g. `image_url`) returns 400
+  `invalid_request` with a clear message. Tool-call function names and
+  arguments strings are counted per call in the same `spawn_blocking` token
+  counting task, and `PER_MESSAGE_OVERHEAD` remains per message (not per text
+  piece).
 
 ## Metrics (`GET /metrics`)
 
@@ -499,22 +551,38 @@ cases). Unless noted, tests use slot-only mode (`TOKEN_BUDGET=0`):
     `completed_total == 2`, `skipped_ahead_total == 0`,
     `aged_barrier_total >= 1`, `admission_wait_count == 2`, and the admission
     wait sum/max are positive.
+30. OpenAI tool-call messages: a message with `content: null` and one with
+    omitted `content`, both with `tool_calls`, are accepted. Exact
+    ApproxCounter prompt count is checked via in-flight `tokens_reserved`
+    (3 messages * 4 overhead + user text + each tool call's function name and
+    arguments, counted separately) and final estimation/waste metrics match
+    the exact expected values.
+31. OpenAI content arrays: an array of two `text` parts is accepted, forwarded
+    unchanged, and counted with each part counted separately (exact in-flight
+    `tokens_reserved` checked; concatenating the parts would give a different
+    count).
+32. Unsupported content part: an `image_url` part returns 400
+    `invalid_request` with a clear message naming the unsupported type; no
+    permits are taken and the backend is untouched.
 
 Gateway unit tests additionally cover config defaults/overrides/validation
 (including `QUEUE_WAIT_TIMEOUT_MS` and `SCHEDULER_AGING_MS`, including `0` and
 invalid values), the pure scheduler core (HOL skip-ahead vs aging=0 strict FIFO,
-aging barrier and single barrier count, bounded starvation simulation, cancel
-of an aged head unblocking followers, `max_queue=0` and `TooLarge` precedence,
-zero-budget reservation normalization, and deterministic pseudo-random
-submit/release/cancel/dispatch invariant sequences), limiter actor behavior
-(admitted-only accounting, immediate `TooLarge` even with a full queue, queue
-wait timeouts for slot and token waits with no outcome and
+aging barrier and single barrier count, no grants past an aged unfit barrier,
+bounded starvation simulation, cancel of an aged head unblocking followers,
+`max_queue=0` and `TooLarge` precedence, zero-budget reservation normalization,
+release clamping with `false` return on double release, and deterministic
+pseudo-random submit/release/cancel/dispatch invariant sequences including the
+work-conserving and barrier no-jump assertions after every dispatch), limiter
+actor behavior (admitted-only accounting, immediate `TooLarge` even with a full
+queue, queue wait timeouts for slot and token waits with no outcome and
 `queue_timeout_total` incremented, token gauges, cancel-race stress of 200 tasks
 over three rounds restoring the full budget and all slots with `in_flight == 0`
 and `queued == 0`, dropping a raw `Grant` without a `SlotPermit` returning
 capacity, and a closed reply before grant returning capacity and continuing
-dispatch), scheduler metrics, and token counters. Mock unit tests cover config
-defaults/overrides/validation.
+dispatch), scheduler metrics, token counters, and `/healthz` liveness
+(`200 ok` then `503 scheduler_stopped` after the test-only actor stop hook).
+Mock unit tests cover config defaults/overrides/validation.
 
 ## Uncertainties / limitations
 
@@ -552,13 +620,22 @@ defaults/overrides/validation.
 - **Output-limit precedence:** when both `max_tokens` and
   `max_completion_tokens` are present, `max_tokens` wins; both are validated
   and only `max_tokens` is forwarded. `null` values are treated as absent.
-- **Tool counting shape:** only a `tools` array is counted, using the compact
-  JSON serialization of the parsed JSON value; no additional per-tool overhead
-  is added. Non-array `tools` values are not counted (and are forwarded
-  unchanged).
-- **Message content shape:** only string `content` is supported for token
-  counting; OpenAI-style multimodal content arrays (or null/missing content)
-  are rejected with 400 `invalid_request`.
+- **Tool counting shape:** a `tools` array is counted using the compact JSON
+  serialization of the parsed JSON value, with no additional per-tool overhead.
+  Non-array `tools` values are not counted (and are forwarded unchanged).
+  Tool-call messages count each call's `function.name` and
+  `function.arguments` string separately; other tool-call fields (such as
+  `id`/`type`) are not counted, and malformed tool-call entries are rejected
+  with 400 `invalid_request`.
+- **Message content shape:** string `content`, content arrays containing only
+  `text` parts, and assistant `tool_calls` messages with `content: null` or
+  omitted content are supported. Non-`text` content parts (including
+  `image_url`) are rejected with 400 `invalid_request`; multimodal inputs are
+  not proxied or counted yet.
+- **Health check scope:** `/healthz` reports scheduler actor liveness only; it
+  does not probe backend connectivity or tokenizer health. If the actor stops
+  or panics, `/healthz` returns 503 `scheduler_stopped` and the monitor logs
+  the failure at error level.
 - **`MAX_QUEUE=0` token rejection code:** when a request does not fit in
   never-wait mode, the response reuses 429 `queue_full` even though the queue
   itself is not full. A dedicated code was outside this stage's scope.
