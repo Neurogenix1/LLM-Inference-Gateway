@@ -122,8 +122,14 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         _ => None,
     };
 
-    // Ask the backend to report real usage in the final SSE chunk. Existing
-    // stream_options keys are preserved; a non-object value is replaced.
+    // OpenAI treats an absent or null `stream` as false; only a JSON `true`
+    // opts into SSE streaming. Non-streaming requests use the buffered path.
+    let stream = matches!(object.get("stream"), Some(Value::Bool(true)));
+
+    // Ask the streaming backend to report real usage in the final SSE chunk.
+    // Existing stream_options keys are preserved; a non-object value is
+    // replaced. Non-streaming requests do NOT get stream_options added: they
+    // return one JSON body whose usage is parsed below instead.
     if let Some(object) = forwarded.as_object_mut() {
         // WHY always pin max_tokens and remove max_completion_tokens: the token
         // reservation is computed from output_cap. If the backend could see a
@@ -132,15 +138,17 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
         object.insert("max_tokens".to_string(), json!(output_cap));
         object.remove("max_completion_tokens");
 
-        match object.get_mut("stream_options") {
-            Some(Value::Object(options)) => {
-                options.insert("include_usage".to_string(), Value::Bool(true));
-            }
-            _ => {
-                object.insert(
-                    "stream_options".to_string(),
-                    json!({ "include_usage": true }),
-                );
+        if stream {
+            match object.get_mut("stream_options") {
+                Some(Value::Object(options)) => {
+                    options.insert("include_usage".to_string(), Value::Bool(true));
+                }
+                _ => {
+                    object.insert(
+                        "stream_options".to_string(),
+                        json!({ "include_usage": true }),
+                    );
+                }
             }
         }
     }
@@ -188,6 +196,18 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     };
 
     let reservation = prompt_tokens.saturating_add(output_cap);
+
+    // WHY reject before acquiring permits: a reservation over the backend
+    // context can never be served even if the gateway has a slot free, so
+    // reject with 413 before submitting to the scheduler and before touching
+    // the backend. This works even when TOKEN_BUDGET=0. Checked before the
+    // token budget because when both limits are configured the context cap is
+    // the tighter per-request physical limit.
+    let backend_context_tokens = state.config.backend_context_tokens;
+    if backend_context_tokens > 0 && reservation > backend_context_tokens {
+        state.metrics.record_context_rejected();
+        return context_exceeded_response();
+    }
 
     // WHY reject before acquiring permits: if the reservation exceeds the
     // whole token budget it could never be admitted, so reject with 413 before
@@ -241,6 +261,18 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     }
     if !upstream_headers.contains_key(CONTENT_TYPE) {
         upstream_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+
+    if !stream {
+        return forward_non_streaming(
+            &state,
+            slot,
+            upstream_headers,
+            forwarded_body,
+            prompt_tokens,
+            reservation,
+        )
+        .await;
     }
 
     let send = state
@@ -300,6 +332,188 @@ pub async fn chat_completions(State(state): State<AppState>, request: Request) -
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;
     response
+}
+
+/// Forwards one non-streaming completion request under a single total deadline
+/// covering response headers and the full buffered body.
+///
+/// The upstream body is buffered up to `MAX_RESPONSE_BYTES`; the slot and token
+/// reservation stay held until the body completes, errors, times out, or the
+/// downstream client disconnects. On every path the upstream response stream is
+/// dropped before the slot is released.
+async fn forward_non_streaming(
+    state: &AppState,
+    slot: SlotPermit,
+    upstream_headers: HeaderMap,
+    forwarded_body: Bytes,
+    prompt_tokens: usize,
+    reservation: usize,
+) -> Response {
+    // One deadline covers both waiting for headers and reading the full body.
+    // A non-streaming request has no incremental response to return, so a
+    // partial or stalled body is not useful to the client.
+    let deadline = deadline_after(state.config.nonstream_timeout);
+    let send = state
+        .client
+        .post(state.config.chat_completions_url())
+        .headers(upstream_headers)
+        .body(forwarded_body)
+        .send();
+
+    let upstream = match tokio::time::timeout_at(deadline, send).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "non-streaming upstream request failed");
+            slot.release(SlotOutcome::UpstreamError);
+            return upstream_error_response();
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                nonstream_timeout_ms = state.config.nonstream_timeout.as_millis() as u64,
+                "non-streaming backend deadline exceeded while waiting for headers"
+            );
+            // timeout_at dropped the send future before this branch, so the
+            // upstream attempt is already cancelled.
+            slot.release(SlotOutcome::Timeout);
+            return nonstream_timeout_response();
+        }
+    };
+
+    let status = upstream.status();
+    let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
+    let cache_control = upstream.headers().get(CACHE_CONTROL).cloned();
+
+    // Keep the upstream body stream and slot together so a client disconnect
+    // cancels the upstream stream before releasing capacity, matching
+    // GuardedStream's invariant.
+    let mut buffered = BufferedUpstream::new(upstream.bytes_stream().boxed(), slot);
+    let max_response_bytes = state.config.max_response_bytes;
+    let read = tokio::time::timeout_at(
+        deadline,
+        read_body_stream_limited(&mut buffered.inner, max_response_bytes),
+    )
+    .await;
+
+    let body_bytes = match read {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(BodyReadError::TooLarge)) => {
+            tracing::warn!(
+                max_response_bytes,
+                "non-streaming backend response exceeded MAX_RESPONSE_BYTES"
+            );
+            // Drop the upstream stream before releasing the slot.
+            buffered.finish(SlotOutcome::UpstreamError);
+            return response_too_large_response();
+        }
+        Ok(Err(BodyReadError::Read(message))) => {
+            tracing::warn!(%message, "failed to read non-streaming backend response body");
+            buffered.finish(SlotOutcome::UpstreamError);
+            return upstream_error_response();
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                nonstream_timeout_ms = state.config.nonstream_timeout.as_millis() as u64,
+                "non-streaming backend deadline exceeded while reading response body"
+            );
+            buffered.finish(SlotOutcome::Timeout);
+            return nonstream_timeout_response();
+        }
+    };
+
+    if status.is_success() {
+        // Usage/estimation/waste metrics have the same semantics as streaming:
+        // only a complete 2xx response with a valid usage object records real
+        // usage; a 2xx body without usable usage increments usage_missing.
+        match parse_usage_json(&body_bytes) {
+            Some(usage) => state.metrics.record_usage(
+                prompt_tokens as u64,
+                reservation as u64,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+            ),
+            None => state.metrics.record_usage_missing(),
+        }
+        // Record metrics before releasing the slot so a settled in_flight
+        // implies settled usage metrics.
+        buffered.finish(SlotOutcome::Completed);
+    } else {
+        // Non-2xx bodies are returned unchanged but never inspected for usage.
+        buffered.finish(SlotOutcome::UpstreamError);
+    }
+
+    let mut response = Response::new(Body::from(body_bytes));
+    *response.status_mut() = status;
+    if let Some(content_type) = content_type {
+        response.headers_mut().insert(CONTENT_TYPE, content_type);
+    }
+    if let Some(cache_control) = cache_control {
+        response.headers_mut().insert(CACHE_CONTROL, cache_control);
+    }
+    response
+}
+
+/// Owns the upstream response body stream and the slot permit for the
+/// buffered non-streaming path.
+///
+/// Field order and the explicit `finish`/`Drop` paths guarantee the upstream
+/// stream is dropped (cancelling the backend request) before capacity is
+/// released to the scheduler.
+struct BufferedUpstream {
+    inner: BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    slot: Option<SlotPermit>,
+}
+
+impl BufferedUpstream {
+    fn new(inner: BoxStream<'static, Result<Bytes, reqwest::Error>>, slot: SlotPermit) -> Self {
+        Self {
+            inner,
+            slot: Some(slot),
+        }
+    }
+
+    fn finish(&mut self, outcome: SlotOutcome) {
+        if self.slot.is_some() {
+            // Explicitly drop the upstream body stream before releasing the
+            // slot so cancellation happens first on every terminal path.
+            drop(std::mem::replace(
+                &mut self.inner,
+                stream::empty::<Result<Bytes, reqwest::Error>>().boxed(),
+            ));
+            if let Some(slot) = self.slot.take() {
+                slot.release(outcome);
+            }
+        }
+    }
+}
+
+impl Drop for BufferedUpstream {
+    fn drop(&mut self) {
+        // Reaching Drop with a slot still held means the handler future was
+        // cancelled by a downstream client disconnect before a terminal path
+        // classified the release. Cancel upstream first, then count Cancelled.
+        self.finish(SlotOutcome::Cancelled);
+    }
+}
+
+async fn read_body_stream_limited(
+    stream: &mut BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    limit: usize,
+) -> Result<Bytes, BodyReadError> {
+    let mut buffer: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| BodyReadError::Read(error.to_string()))?;
+        if buffer.len().saturating_add(chunk.len()) > limit {
+            return Err(BodyReadError::TooLarge);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(buffer))
+}
+
+fn parse_usage_json(bytes: &[u8]) -> Option<Usage> {
+    serde_json::from_slice::<UsageEnvelope>(bytes)
+        .ok()
+        .and_then(|envelope| envelope.usage)
 }
 
 /// Collects the individual strings that contribute to `prompt_tokens`.
@@ -710,6 +924,24 @@ fn request_too_large_response() -> Response {
     )
 }
 
+fn context_exceeded_response() -> Response {
+    error_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "invalid_request_error",
+        "context_exceeded",
+        "The request's token reservation exceeds the gateway's BACKEND_CONTEXT_TOKENS limit.",
+    )
+}
+
+fn response_too_large_response() -> Response {
+    error_response(
+        StatusCode::BAD_GATEWAY,
+        "upstream_error",
+        "response_too_large",
+        "The inference backend response exceeded the gateway's MAX_RESPONSE_BYTES limit.",
+    )
+}
+
 fn internal_error_response() -> Response {
     error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -769,6 +1001,18 @@ fn header_timeout_response() -> Response {
     let body = json!({
         "error": {
             "message": "The inference backend did not send response headers in time.",
+            "type": "timeout_error",
+            "code": "backend_timeout"
+        }
+    });
+
+    (StatusCode::GATEWAY_TIMEOUT, Json(body)).into_response()
+}
+
+fn nonstream_timeout_response() -> Response {
+    let body = json!({
+        "error": {
+            "message": "The inference backend did not complete the response in time.",
             "type": "timeout_error",
             "code": "backend_timeout"
         }

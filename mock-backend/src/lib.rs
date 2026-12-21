@@ -2,12 +2,13 @@ pub mod config;
 pub mod stats;
 mod stream;
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
@@ -15,6 +16,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde_json::json;
 use tokio::net::TcpListener;
 
 pub use config::Config;
@@ -56,9 +58,14 @@ struct ChatCompletionRequest {
     #[serde(default)]
     stall_after_tokens: Option<usize>,
     /// Fault injection: return this HTTP status code instead of 200. The
-    /// normal SSE body (tokens, usage chunk, `[DONE]`) is still streamed.
+    /// normal SSE body (tokens, usage chunk, `[DONE]`) or non-streaming JSON
+    /// body is still returned.
     #[serde(default)]
     status_code: Option<u16>,
+    /// Absent or null behaves like false: return one OpenAI JSON completion
+    /// body with usage instead of an SSE stream.
+    #[serde(default)]
+    stream: Option<bool>,
 }
 
 pub fn router(config: Config) -> Router {
@@ -116,6 +123,82 @@ async fn chat_completions(
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
 
+    let status = request
+        .status_code
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::OK);
+
+    if !request.stream.unwrap_or(false) {
+        // Non-streaming completion: headers are sent after `header_delay_ms`
+        // (already applied above), while token generation delays happen in the
+        // body stream so the total-timeout path can be exercised after headers
+        // have arrived. The concurrency guard lives in the body stream too.
+        let content: String = (0..token_count)
+            .map(|token_index| format!("tok{token_index} "))
+            .collect();
+        let payload = json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": content
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": token_count as u64
+            }
+        });
+        let bytes = match serde_json::to_vec(&payload) {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(error) => {
+                tracing::error!(%error, "failed to serialize mock completion JSON");
+                let mut response =
+                    Response::new(Body::from("mock backend failed to serialize response"));
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                return response;
+            }
+        };
+        let stall_after_tokens = request.stall_after_tokens;
+        let body = futures::stream::once(async move {
+            // Move the guard in before any delay; it drops only when this
+            // future completes, stalls forever, or is dropped on disconnect.
+            let _guard = guard;
+            for token_index in 0..token_count {
+                if stall_after_tokens.is_some_and(|limit| token_index >= limit) {
+                    // Fault injection: after `limit` tokens the response body
+                    // never completes (no bytes are yielded).
+                    loop {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                if !token_delay.is_zero() {
+                    tokio::time::sleep(token_delay).await;
+                }
+            }
+            if stall_after_tokens.is_some_and(|limit| token_count >= limit) {
+                // Matches streaming: stalling at or after the last token
+                // prevents the terminal finish/usage chunk and completion.
+                loop {
+                    std::future::pending::<()>().await;
+                }
+            }
+            Ok::<Bytes, Infallible>(bytes)
+        });
+
+        let mut response = Response::new(Body::from_stream(body));
+        *response.status_mut() = status;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return response;
+    }
+
     let body_stream = stream::completion_stream(
         guard,
         stream::CompletionSpec {
@@ -128,11 +211,6 @@ async fn chat_completions(
             stall_after_tokens: request.stall_after_tokens,
         },
     );
-
-    let status = request
-        .status_code
-        .and_then(|code| StatusCode::from_u16(code).ok())
-        .unwrap_or(StatusCode::OK);
 
     let mut response = Response::new(Body::from_stream(body_stream));
     *response.status_mut() = status;

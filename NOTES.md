@@ -1,11 +1,11 @@
-# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 — LLM Inference Gateway notes
+# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 + Stage 4b — LLM Inference Gateway notes
 
 ## Structure
 
 ```
 Cargo.toml                      virtual workspace
 gateway/
-  src/config.rs                 env parsing and validation
+  src/config.rs                 env parsing and validation, tokenizer policy
   src/tokens.rs                 TokenCounter, ApproxCounter, HfTokenCounter
   src/scheduler.rs              pure scheduler core (no async/locking): wait queue,
                                 skip-ahead + aging barrier, clamped release, capacity,
@@ -14,12 +14,13 @@ gateway/
                                 SlotPermit, CancelGuard, wait timeout, liveness and
                                 actor-exit/panic error logging
   src/metrics.rs                atomic counters/gauges, SlotOutcome, queue timeout and
-                                scheduler metrics, JSON snapshot
+                                scheduler metrics, context rejections, JSON snapshot
   src/proxy.rs                  body buffering/validation, OpenAI message handling
                                 (tool_calls, content arrays), token counting incl.
-                                tools, max_tokens rewriting, forwarding, header/idle
-                                timeouts, GuardedStream, usage tracker, upstream status
-                                classification, errors
+                                tools, backend context cap, max_tokens rewriting,
+                                forwarding, streaming header/idle timeouts, buffered
+                                non-streaming total deadline/response cap, usage
+                                parsing, upstream status classification, errors
   src/lib.rs                    AppState, router, serve(), honest /healthz
   src/main.rs                   gateway binary
   tests/acceptance.rs           integration tests against the real routers
@@ -27,9 +28,13 @@ mock-backend/
   src/config.rs                 env defaults and validation
   src/stats.rs                  current / max-observed concurrency tracking
   src/stream.rs                 SSE completion stream, usage chunk, stall fault injection
-  src/lib.rs                    router, handlers, header delay, status_code fault, prompt word
-                                count, serve()
+  src/lib.rs                    router, handlers, streaming and non-streaming JSON
+                                completions, header delay, status_code fault, prompt
+                                word count, serve()
   src/main.rs                   mock-backend binary
+docs/
+  real-backend-findings.md      measurements from one real-backend machine and the
+                                recommended profile derived from them
 ```
 
 ## Running
@@ -43,15 +48,18 @@ cargo test --workspace
 Gateway env vars (defaults): `MAX_CONCURRENT=4`, `MAX_QUEUE=16`,
 `BACKEND_URL=http://127.0.0.1:9000`, `PORT=8080`, `HEADER_TIMEOUT_MS=30000`,
 `IDLE_TIMEOUT_MS=15000`, `QUEUE_WAIT_TIMEOUT_MS=10000`, `SCHEDULER_AGING_MS=2000`,
-`TOKEN_BUDGET=0`, `DEFAULT_MAX_OUTPUT_TOKENS=256`, `MAX_OUTPUT_TOKENS=1024`,
-`MAX_BODY_BYTES=1048576`, `TOKENIZER_PATH` (optional, unset),
+`TOKEN_BUDGET=0`, `BACKEND_CONTEXT_TOKENS=0`, `BACKEND_PARALLEL` (optional,
+unset), `ALLOW_APPROX_TOKENIZER` (unset; only `1` opts in),
+`DEFAULT_MAX_OUTPUT_TOKENS=1024`, `MAX_OUTPUT_TOKENS=2048`,
+`MAX_BODY_BYTES=1048576`, `NONSTREAM_TIMEOUT_MS=180000`,
+`MAX_RESPONSE_BYTES=8388608`, `TOKENIZER_PATH` (optional, unset),
 `PER_MESSAGE_OVERHEAD=4`.
 
 Validation at startup:
 
 - Timeout values (`HEADER_TIMEOUT_MS`, `IDLE_TIMEOUT_MS`,
-  `QUEUE_WAIT_TIMEOUT_MS`) must be integers of at least 1 ms; `0` is rejected
-  because it would abort every request immediately.
+  `QUEUE_WAIT_TIMEOUT_MS`, `NONSTREAM_TIMEOUT_MS`) must be integers of at
+  least 1 ms; `0` is rejected because it would abort every request immediately.
 - `SCHEDULER_AGING_MS` must be an integer >= 0 (`0` is valid and means strict
   FIFO; negative or non-integer values are rejected).
 - `TOKEN_BUDGET` must be an integer from 0 to `u32::MAX` (further capped by
@@ -59,36 +67,67 @@ Validation at startup:
   disables token limiting (slot-only mode). `MAX_CONCURRENT` and `MAX_QUEUE`
   are positive/zero counts capped at `MAX_CAPACITY`, rejecting absurd values
   such as `usize::MAX`.
+- `BACKEND_CONTEXT_TOKENS` must be an integer >= 0; `0` disables the cap.
+  When it is > 0 and `TOKEN_BUDGET` is also > 0, it must not exceed
+  `TOKEN_BUDGET` (otherwise startup fails: a context cap above the token
+  budget can never bind). It is valid with `TOKEN_BUDGET=0`.
+- `BACKEND_PARALLEL`, when set, must be an integer >= 1 and at least
+  `MAX_CONCURRENT`; a larger `MAX_CONCURRENT` fails startup because the
+  gateway would admit more concurrent requests than the backend can run,
+  turning header timeouts into backend-queue wait measurements.
 - `DEFAULT_MAX_OUTPUT_TOKENS` and `MAX_OUTPUT_TOKENS` must be at least 1. The
-  default may be configured above the cap; it is clamped per request.
-- `MAX_BODY_BYTES` must be at least 1. `PER_MESSAGE_OVERHEAD` may be 0.
+  default (`1024`) may be configured above the cap (`2048`); it is clamped per
+  request. WHY these defaults: reasoning models spend output tokens on internal
+  reasoning before producing visible content, so small caps such as 256 can
+  produce empty content.
+- `MAX_BODY_BYTES` and `MAX_RESPONSE_BYTES` must be at least 1.
+  `PER_MESSAGE_OVERHEAD` may be 0.
 - `TOKENIZER_PATH` is trimmed; an empty value is treated as unset. When set,
   the tokenizer file is loaded at router startup and an invalid/unreadable file
-  fails startup. When unset, a warning is logged and `ApproxCounter` is used.
+  fails startup. When unset and either token limit is active (`TOKEN_BUDGET > 0`
+  or `BACKEND_CONTEXT_TOKENS > 0`), startup is refused unless
+  `ALLOW_APPROX_TOKENIZER=1` (exactly `1` after trimming) explicitly opts into
+  `ApproxCounter`, which then logs at error level that it under-counts
+  non-English text (Persian ~2.3x, code ~1.5x). When both limits are 0, an
+  unset `TOKENIZER_PATH` keeps the previous warning and uses `ApproxCounter`.
+  The policy is enforced both in `Config::from_lookup` and in `build_state`
+  (defense in depth for directly constructed `Config` values).
 
 Mock-backend env vars (defaults): `PORT=9000`, `TOKEN_DELAY_MS=50`,
 `TOKEN_COUNT=5`. A request can override them with JSON fields `token_delay_ms`
 and `token_count`; `max_tokens` is accepted as a fallback for `token_count`.
 Fault-injection fields:
 
+- `stream` — absent, null, false, or any value other than JSON `true` selects
+  a single non-streaming JSON completion instead of SSE. The mock's typed
+  request parser accepts absent/null/boolean values (non-boolean values are
+  rejected by its JSON extractor). The non-streaming body is
+  `chat.completion` JSON with `choices[0].message.content` made of the same
+  `tok{i} ` pieces and `usage: {prompt_tokens, completion_tokens}`;
+  `completion_tokens` is `token_count`.
 - `header_delay_ms` — wait this long after reading the request, before sending
-  response headers. The mock's concurrency guard is held during the delay and
-  is released if the caller cancels the request.
+  response headers (both streaming and non-streaming). The mock's concurrency
+  guard is held during the delay and is released if the caller cancels the
+  request.
 - `stall_after_tokens` — emit this many tokens, then stop producing data while
   keeping the connection open (no more chunks, no finish chunk, no usage chunk,
-  no `[DONE]`). The concurrency guard stays held until the caller drops the
-  connection.
-- `status_code` — return this HTTP status code instead of 200. The normal SSE
-  body (tokens, finish chunk, usage chunk, `[DONE]`) is still streamed
-  unchanged. Invalid codes fall back to 200.
+  no `[DONE]`, and for non-streaming never yields the JSON body). For
+  non-streaming, token delays run inside the response body stream, so headers
+  can arrive well before the body completes; the concurrency guard stays held
+  until the caller drops the connection/response body.
+- `status_code` — return this HTTP status code instead of 200 for either the
+  streaming SSE body (tokens, finish chunk, usage chunk, `[DONE]`) or the
+  non-streaming JSON body. The normal body is still returned unchanged.
+  Invalid codes fall back to 200.
 
-Each token is an OpenAI-style `chat.completion.chunk` containing `tok{i} `,
-followed by a finish chunk, a final usage chunk (`choices: []`,
-`usage: {prompt_tokens, completion_tokens}`), and `data: [DONE]`.
-`prompt_tokens` is the number of whitespace-separated words across all message
-contents; `completion_tokens` is the number of tokens actually emitted.
-The gateway always rewrites `stream_options.include_usage = true`, but the mock
-emits the usage chunk unconditionally.
+For streaming, each token is an OpenAI-style `chat.completion.chunk`
+containing `tok{i} `, followed by a finish chunk, a final usage chunk
+(`choices: []`, `usage: {prompt_tokens, completion_tokens}`), and
+`data: [DONE]`. `prompt_tokens` is the number of whitespace-separated words
+across all message contents; `completion_tokens` is the number of tokens
+actually emitted. The gateway always rewrites
+`stream_options.include_usage = true` only on streaming requests (the mock emits
+the streaming usage chunk unconditionally).
 
 Endpoints:
 
@@ -99,6 +138,32 @@ Endpoints:
   stopped or panicked.
 - `GET /metrics` — JSON snapshot with the fields listed under Metrics below.
 - Mock `GET /stats` — `{"current":0,"max_observed":0}` (high-water mark since start).
+
+## Recommended profile (measured single-backend setup)
+
+For the machine measured in `docs/real-backend-findings.md` (one backend with an
+8192-token context and static per-slot KV cache), use:
+
+```text
+MAX_CONCURRENT=1
+BACKEND_PARALLEL=1
+BACKEND_CONTEXT_TOKENS=8192
+TOKEN_BUDGET=8192
+DEFAULT_MAX_OUTPUT_TOKENS=1024
+# MAX_OUTPUT_TOKENS default 2048
+TOKENIZER_PATH=/path/to/tokenizer.json   # required for active limits unless opting in
+# ALLOW_APPROX_TOKENIZER=1               # explicit experiment opt-in only
+```
+
+`BACKEND_CONTEXT_TOKENS` and `TOKEN_BUDGET` are equal (allowed; the context cap
+is checked first). With static per-slot KV, backend capacity is fixed per slot
+(`-c 8192 -np 2` exposed 4096 context per slot on the measured machine), so the
+token budget does not bind beyond the slot count and context cap. Keeping
+`MAX_CONCURRENT=1` on a one-slot backend avoids turning gateway header timeouts
+into backend queue wait. `DEFAULT_MAX_OUTPUT_TOKENS=1024` leaves room for
+reasoning before visible content, and `MAX_OUTPUT_TOKENS=2048` allows explicit
+longer requests. An exact tokenizer keeps admission counts trustworthy;
+`ApproxCounter` under-counts Persian by about 2.3x and code by about 1.5x.
 
 ## Token counting
 
@@ -153,6 +218,15 @@ Endpoints:
   validated. Values above the cap are clamped.
 - `reservation = prompt_tokens + output_cap`, where `prompt_tokens` includes
   tool-definition tokens when `tools` is an array.
+- If `BACKEND_CONTEXT_TOKENS > 0` and `reservation > BACKEND_CONTEXT_TOKENS`,
+  the gateway returns 413 JSON `error.code = "context_exceeded"` and increments
+  `context_rejected_total` BEFORE submitting to the scheduler or taking any
+  capacity. This runs even when `TOKEN_BUDGET=0`. WHY: the context cap is a
+  physical per-request limit; admitting such a request can only fail at the
+  backend, and counting it separately from `oversize_rejected_total` keeps
+  token-budget rejections distinguishable. When both limits are configured the
+  context cap is the tighter per-request limit, so it is checked first and a
+  context rejection does not increment `oversize_rejected_total`.
 - If `TOKEN_BUDGET > 0` and `reservation > TOKEN_BUDGET`, the gateway returns
   413 JSON `error.code = "request_too_large"` and increments
   `oversize_rejected_total` BEFORE submitting to the scheduler or taking any
@@ -169,9 +243,13 @@ Endpoints:
 - Forwarded JSON always has `max_tokens = output_cap` inserted, even when the
   client sent no limit, and `max_completion_tokens` is removed. WHY: the
   reservation is computed from `output_cap`; a reservation the backend can
-  exceed protects nothing. `stream_options.include_usage = true` is set
-  (preserving other `stream_options` keys; a non-object value is replaced).
-  All other request fields, including `tools`, are forwarded unchanged.
+  exceed protects nothing. `stream` is treated as true only when it is JSON
+  `true`. For streaming requests (`stream: true`),
+  `stream_options.include_usage = true` is set (preserving other
+  `stream_options` keys; a non-object value is replaced). Non-streaming
+  requests (absent/null/non-`true` `stream`) do NOT get `stream_options`.
+  All other request fields, including `stream` as sent and `tools`, are
+  forwarded unchanged.
 - **Admission through the scheduler:** requests call
   `acquire_with_reservation(reservation)` (or `acquire()` with reservation 0).
   The limiter submits to the single scheduler actor and waits for a grant; no
@@ -319,6 +397,71 @@ Endpoints:
   counting task, and `PER_MESSAGE_OVERHEAD` remains per message (not per text
   piece).
 
+## Stage 4b — context cap, tokenizer policy, defaults, non-streaming
+
+- **Backend context cap:** `BACKEND_CONTEXT_TOKENS` (default `0`, disabled)
+  caps `reservation = prompt_tokens + output_cap` before admission. When > 0
+  and exceeded, the gateway returns 413 JSON `context_exceeded` and increments
+  `context_rejected_total` (separate from `oversize_rejected_total`), with no
+  permit taken and the backend untouched. It works with `TOKEN_BUDGET=0` and is
+  checked before the token-budget pre-check. Startup rejects
+  `BACKEND_CONTEXT_TOKENS > TOKEN_BUDGET` when both are > 0.
+- **`BACKEND_PARALLEL`:** optional advisory backend parallelism. If set, it
+  must be >= 1 and >= `MAX_CONCURRENT`; otherwise startup fails. WHY: admitting
+  more concurrent requests than the backend runs in parallel makes upstream
+  requests wait inside the backend, so gateway header timeouts would measure
+  backend queueing rather than backend response latency. The gateway does not
+  otherwise use this value for scheduling.
+- **Tokenizer policy:** `Config::from_lookup` refuses startup when
+  `TOKEN_BUDGET > 0` or `BACKEND_CONTEXT_TOKENS > 0` and `TOKENIZER_PATH` is
+  unset, unless `ALLOW_APPROX_TOKENIZER=1`. With the opt-in, `ApproxCounter` is
+  still used and `build_state` logs at error level that it under-counts
+  non-English text (Persian ~2.3x, code ~1.5x). With both limits 0, an unset
+  `TOKENIZER_PATH` keeps the previous warning-level behavior. `build_state`
+  enforces the same policy again for directly constructed `Config` values.
+  WHY: an approximate count used for admission can under-count the real prompt
+  by more than half and admit requests that exceed the backend context.
+- **Output defaults:** `DEFAULT_MAX_OUTPUT_TOKENS=1024` (was 256) and
+  `MAX_OUTPUT_TOKENS=2048` (was 1024). WHY: reasoning models spend output
+  tokens on internal reasoning before producing visible content; small caps can
+  produce empty content. Requests still have their configured requested limit
+  clamped to `MAX_OUTPUT_TOKENS`, and the forwarded `max_tokens` is always
+  pinned to that cap.
+- **Non-streaming proxy:** `stream` is true only for JSON `true`; absent,
+  `null`, `false`, and other non-`true` values use the buffered non-streaming
+  path (no `stream_options` is added). The same request buffering, validation,
+  token counting, context cap, and token-budget checks run first. After
+  admission, one total deadline `NONSTREAM_TIMEOUT_MS` (default 180000, min 1)
+  covers waiting for response headers AND reading the full response body. The
+  body is buffered up to `MAX_RESPONSE_BYTES` (default 8 MiB); if it exceeds
+  that limit the gateway returns 502 JSON `response_too_large` and releases the
+  slot as `UpstreamError`. A deadline expiry returns 504 JSON
+  `backend_timeout` and releases as `Timeout`; a send/read error returns 502
+  `backend_unavailable` and releases as `UpstreamError`. On success: 2xx is
+  `Completed`, non-2xx is `UpstreamError`, and backend status, `Content-Type`
+  (plus `Cache-Control`), and body bytes are returned unchanged. 2xx JSON
+  bodies have `usage` parsed and record the same usage/estimation/waste metrics
+  as streaming (`usage_missing_total` when absent or invalid); non-2xx bodies
+  never touch usage metrics. Non-streaming response forwarding owns the
+  upstream body stream together with the slot via `BufferedUpstream`, whose
+  explicit/drop paths drop the upstream stream (cancelling the backend request)
+  before releasing the slot; a client disconnect during buffering counts as
+  `Cancelled`. `stream: true` keeps the streaming header/idle-timeout path
+  unchanged.
+- **Mock non-streaming:** absent/null/false `stream` returns one JSON
+  `chat.completion` with usage; token delays happen in the body stream so tests
+  can stall bodies after headers; `header_delay_ms`, `status_code`, and
+  `stall_after_tokens` apply to both modes (a stall never completes the
+  response).
+- **Measured profile:** see `docs/real-backend-findings.md`. For that measured
+  single-backend machine the recommended profile is `MAX_CONCURRENT=1`,
+  `BACKEND_PARALLEL=1`, `BACKEND_CONTEXT_TOKENS=8192`, `TOKEN_BUDGET=8192`,
+  `DEFAULT_MAX_OUTPUT_TOKENS=1024` (with an exact `TOKENIZER_PATH`, or an
+  explicit `ALLOW_APPROX_TOKENIZER=1` experiment opt-in). With static per-slot
+  KV cache, a token budget does not bind beyond slots/context cap: the backend
+  reserves KV per slot, so capacity is limited by the slot count and the
+  per-request context cap rather than by sharing a token pool across slots.
+
 ## Metrics (`GET /metrics`)
 
 Existing Stage 1.5 fields: `in_flight`, `queued`, `rejected_total`,
@@ -342,8 +485,9 @@ Stage 2 additions:
   `(reservation - (usage.prompt_tokens + usage.completion_tokens))` for
   completed responses with usage. Can be negative if the backend reports more
   tokens than were reserved.
-- `usage_missing_total`: completed 2xx responses whose stream ended normally
-  but contained no valid usage object.
+- `usage_missing_total`: completed 2xx responses whose streaming body ended
+  normally or whose buffered non-streaming body completed but contained no
+  valid usage object.
 
 Stage 2.5 addition:
 
@@ -362,6 +506,13 @@ Stage 3 additions:
   enqueue time in whole milliseconds; immediate admission records 0; a request
   is counted once when its grant is successfully delivered. Requests cancelled
   or timed out before admission are not counted.
+
+Stage 4b addition:
+
+- `context_rejected_total`: 413 rejections for `context_exceeded`, i.e. a
+  reservation exceeding `BACKEND_CONTEXT_TOKENS`, checked before admission.
+  Separate from `oversize_rejected_total` (body/request too large) and
+  `rejected_total` (429 queue full); it is not a slot outcome.
 
 Metrics semantics notes:
 
@@ -388,14 +539,23 @@ Metrics semantics notes:
   mid-stream it is also `UpstreamError`; client disconnect is `Cancelled` and
   idle timeout is `Timeout`.
 - `rejected_total` counts 429 queue-full rejections only; `queue_timeout_total`
-  counts 503 queue-wait timeouts only; oversize 413s count in
-  `oversize_rejected_total`. None of these are slot releases and none affect
+  counts 503 queue-wait timeouts only; body/request-too-large 413s count in
+  `oversize_rejected_total` and context-cap 413s count in
+  `context_rejected_total`. None of these are slot releases and none affect
   the four outcome counters.
-- Usage/estimation/waste metrics are recorded only on normal EOF of a 2xx
-  upstream response (classified `Completed`), before the slot is released, so
-  once `in_flight` settles the usage metrics are settled too. Error, timeout,
-  cancellation, and non-2xx paths never attribute partial usage and never
-  increment `usage_missing_total`.
+- Usage/estimation/waste metrics are recorded only on a successful 2xx
+  completion: normal EOF of a streamed response (classified `Completed`) or a
+  fully buffered non-streaming body with 2xx status (classified `Completed`),
+  before the slot is released, so once `in_flight` settles the usage metrics
+  are settled too. For non-streaming responses usage is parsed from the JSON
+  body; an absent/invalid usage object increments `usage_missing_total`. Error,
+  timeout, cancellation, `response_too_large`, and non-2xx paths never
+  attribute partial usage and never increment `usage_missing_total`.
+- Non-streaming responses share the same slot/outcome semantics: 2xx is
+  `Completed`, non-2xx is `UpstreamError`, total-deadline expiry is `Timeout`,
+  read/send failure or `response_too_large` is `UpstreamError`, and client
+  disconnect while buffering is `Cancelled`. The deadline starts after
+  admission; queue waiting remains bounded by `QUEUE_WAIT_TIMEOUT_MS`.
 - Usage is parsed best-effort from SSE `data:` lines in a bounded line-based
   tracker (64 KiB single-line cap; overflow simply stops usage tracking for
   that response). Parsing is synchronous, never errors, and never awaits, so
@@ -442,19 +602,45 @@ Metrics semantics notes:
   before admission never held a `SlotPermit` and increments no outcome
   counter; only `queue_timeout_total` changes for a timeout.
 - **Streaming:** the upstream request body is the buffered/rewritten JSON
-  (required for validation, reservation enforcement, and `stream_options`);
-  the response uses `Body::from_stream`. Backend status (including non-2xx),
-  `Content-Type`, and `Cache-Control` are passed through. Connection setup has
-  a fixed 5 s connect timeout in addition to the header/idle timeouts.
+  (required for validation, reservation enforcement, and streaming
+  `stream_options`); the response uses `Body::from_stream`. Backend status
+  (including non-2xx), `Content-Type`, and `Cache-Control` are passed through.
+  Connection setup has a fixed 5 s connect timeout in addition to the
+  header/idle timeouts.
+- **Non-streaming (Stage 4b):** `stream` is true only for JSON `true`;
+  absent/null/false/non-`true` values take the buffered path and do NOT get
+  `stream_options`. After admission, one `timeout_at` deadline of
+  `NONSTREAM_TIMEOUT_MS` is created and reused for `send()` (headers) and for
+  reading the full response body, so the total time for headers + body is
+  bounded by one budget. Queue waiting remains bounded separately by
+  `QUEUE_WAIT_TIMEOUT_MS`. The upstream body is read chunk-by-chunk up to
+  `MAX_RESPONSE_BYTES`; exceeding it returns 502 JSON `response_too_large` and
+  records `UpstreamError`. Deadline expiry returns 504 JSON `backend_timeout`
+  and records `Timeout`; send/read failure returns 502 `backend_unavailable`
+  and records `UpstreamError`; client disconnect during buffering records
+  `Cancelled`. On completion, 2xx is `Completed` and non-2xx is
+  `UpstreamError`; backend status, `Content-Type` (and `Cache-Control`), and
+  raw body bytes are returned unchanged, and JSON `usage` is parsed only for
+  2xx. `BufferedUpstream` owns the upstream body stream together with the
+  slot; both its explicit finish path and its `Drop` drop the upstream stream
+  (cancelling the backend request) before releasing the slot.
 - **Mock concurrency:** a guard is created at request start (before any header
-  delay) and moved into the SSE stream state, so `/stats` `current` follows the
-  real request lifetime and drops when a caller disconnects or cancels.
+  delay) and moved into the SSE stream state or (non-streaming) held by the
+  response body stream, so `/stats` `current` follows the real request lifetime
+  and drops when a caller disconnects or cancels. Non-streaming token delays
+  run inside the body stream after headers; a stalled response never completes.
 
 ## Acceptance tests
 
 `gateway/tests/acceptance.rs` starts the real mock and gateway routers on
 ephemeral loopback ports and covers (with short tens-of-ms timeouts for timeout
-cases). Unless noted, tests use slot-only mode (`TOKEN_BUDGET=0`):
+cases). Unless noted, tests use slot-only mode (`TOKEN_BUDGET=0`,
+`BACKEND_CONTEXT_TOKENS=0`) and the default `GatewaySettings` (output defaults
+1024/2048, `NONSTREAM_TIMEOUT_MS=180000`, `MAX_RESPONSE_BYTES=8 MiB`). Tests
+that enable `TOKEN_BUDGET > 0` or `BACKEND_CONTEXT_TOKENS > 0` explicitly set
+`allow_approx_tokenizer: true` to opt into `ApproxCounter`; their expected
+counts are unchanged from earlier stages. Slot-only (`TOKEN_BUDGET=0`) tests
+keep the default `allow_approx_tokenizer: false`:
 
 1. `/healthz` and initial `/metrics` shape (all counters/gauges start at zero,
    including `queue_timeout_total` and the Stage 3 scheduler metrics).
@@ -564,10 +750,50 @@ cases). Unless noted, tests use slot-only mode (`TOKEN_BUDGET=0`):
 32. Unsupported content part: an `image_url` part returns 400
     `invalid_request` with a clear message naming the unsupported type; no
     permits are taken and the backend is untouched.
+33. Context cap before admission with `TOKEN_BUDGET=0`: streaming and
+    non-streaming reservations above `BACKEND_CONTEXT_TOKENS=100` return 413
+    JSON `context_exceeded`, increment `context_rejected_total` (not
+    `oversize_rejected_total`), take no permits, and leave backend `/stats`
+    untouched; a reservation exactly at the cap still succeeds.
+34. Context cap precedence: with `TOKEN_BUDGET=1000` and
+    `BACKEND_CONTEXT_TOKENS=500`, a 600-token reservation hits the context cap
+    first and counts separately; a 400-token reservation succeeds.
+35. Non-streaming variants and metrics: `stream:false`, absent `stream`, and
+    `stream:null` return JSON completions with usage; `stream:true` still
+    returns SSE. Usage, estimation-error, and waste metrics match streaming
+    semantics exactly.
+36. Non-streaming forwarding (capturing backend): absent/null/false/non-boolean
+    `stream` values are forwarded unchanged without adding `stream_options`,
+    `max_tokens` is set, `max_completion_tokens` is removed; backend 201 status,
+    custom `Content-Type`, and JSON body are passed through unchanged and count
+    as completed.
+37. Non-streaming missing usage: a 2xx JSON response without `usage` passes
+    through unchanged and increments `usage_missing_total`, leaving
+    estimation/waste metrics at zero.
+38. Non-streaming non-2xx: a faulted 503 JSON response passes status,
+    content type, and body through unchanged, counts as `upstream_error_total`,
+    leaves usage metrics untouched, and frees the slot for reuse.
+39. Non-streaming response too large: a body exceeding `MAX_RESPONSE_BYTES`
+    returns 502 JSON `response_too_large`, counts as `upstream_error_total`,
+    releases the slot, and leaves the slot reusable.
+40. Non-streaming total deadline: one `NONSTREAM_TIMEOUT_MS` deadline covers
+    both delayed headers and a stalled body (checked against a header delay and
+    a body stall after 200 ms headers), returns 504 JSON `backend_timeout`,
+    counts `timeout_total`, and releases capacity; the slot is reusable.
+41. Non-streaming client disconnect: aborting the client while the JSON body is
+    still buffering cancels the mock request promptly, counts
+    `cancelled_total`, releases the slot, and leaves it immediately reusable.
 
 Gateway unit tests additionally cover config defaults/overrides/validation
 (including `QUEUE_WAIT_TIMEOUT_MS` and `SCHEDULER_AGING_MS`, including `0` and
-invalid values), the pure scheduler core (HOL skip-ahead vs aging=0 strict FIFO,
+invalid values; `BACKEND_CONTEXT_TOKENS` and `BACKEND_PARALLEL` validation,
+including a context cap above `TOKEN_BUDGET`, equality, and context cap with
+`TOKEN_BUDGET=0`; the tokenizer policy refusing limits without a tokenizer,
+accepting explicit `ALLOW_APPROX_TOKENIZER=1` only, accepting an explicit
+`TOKENIZER_PATH`, and not refusing when both limits are `0`; and the new
+1024/2048 output defaults plus timeout/response-cap parsing), enforcement of
+the tokenizer policy again in `build_state` for directly constructed `Config`
+values, the pure scheduler core (HOL skip-ahead vs aging=0 strict FIFO,
 aging barrier and single barrier count, no grants past an aged unfit barrier,
 bounded starvation simulation, cancel of an aged head unblocking followers,
 `max_queue=0` and `TooLarge` precedence, zero-budget reservation normalization,
@@ -580,7 +806,8 @@ queue, queue wait timeouts for slot and token waits with no outcome and
 over three rounds restoring the full budget and all slots with `in_flight == 0`
 and `queued == 0`, dropping a raw `Grant` without a `SlotPermit` returning
 capacity, and a closed reply before grant returning capacity and continuing
-dispatch), scheduler metrics, token counters, and `/healthz` liveness
+dispatch), scheduler metrics (including separate `oversize_rejected_total` and
+`context_rejected_total` counters), token counters, and `/healthz` liveness
 (`200 ok` then `503 scheduler_stopped` after the test-only actor stop hook).
 Mock unit tests cover config defaults/overrides/validation.
 
@@ -654,9 +881,9 @@ Mock unit tests cover config defaults/overrides/validation.
   treated as missing usage (`usage_missing_total`).
 - **Slot-only mode still runs Stage 2/2.5 accounting:** request buffering,
   validation, token counting (including tools), `max_tokens` rewriting,
-  `stream_options.include_usage`, usage parsing, and estimation/waste metrics
-  are active even when `TOKEN_BUDGET=0`. Only token-based admission and the
-  token gauges are disabled.
+  streaming `stream_options.include_usage`, usage parsing, and
+  estimation/waste metrics are active even when `TOKEN_BUDGET=0`. Only
+  token-based admission and the token gauges are disabled.
 - **Body buffering replaces Stage 1.5 request streaming:** request bodies are
   now buffered up to `MAX_BODY_BYTES` (default 1 MiB) before forwarding, which
   is required for validation and token counting. There is no early
@@ -680,8 +907,32 @@ Mock unit tests cover config defaults/overrides/validation.
 - **No TLS:** reqwest is built with `default-features = false` and only
   `stream` + `json`, so `BACKEND_URL` is validated as `http://` only.
 - **Mock interface names:** env names, request override/fault-injection fields
-  (now including `status_code`), usage chunk shape, and `/stats` field names
-  were chosen here because the task did not prescribe them.
+  (`token_delay_ms`, `token_count`, `stream`, `header_delay_ms`,
+  `stall_after_tokens`, `status_code`), streaming/non-streaming response shapes,
+  usage chunk shape, and `/stats` field names were chosen here because the task
+  did not prescribe them. The mock's request parser accepts `stream` as
+  absent/null/boolean; a non-boolean non-`true` `stream` value (handled as
+  non-streaming by the gateway) is covered with a generic capturing backend
+  instead. Its non-streaming `stall_after_tokens` path never yields the JSON
+  body, including when the limit is at or above `token_count`.
+- **Non-streaming memory and timing:** the gateway buffers the entire
+  non-streaming response body up to `MAX_RESPONSE_BYTES` (default 8 MiB) in
+  memory, so peak memory scales with concurrent non-streaming requests times
+  that cap (plus request buffering). The `NONSTREAM_TIMEOUT_MS` deadline starts
+  after admission and excludes queue wait, which is bounded by
+  `QUEUE_WAIT_TIMEOUT_MS`. Non-streaming responses have no incremental idle
+  timeout; they rely on that single total deadline.
+- **`BACKEND_PARALLEL` is advisory:** it is validated against
+  `MAX_CONCURRENT` at startup but is not sent to the backend and is not used by
+  the scheduler. It only prevents configuring more gateway concurrency than the
+  operator declares the backend can run.
+- **Tokenizer policy residual risk:** `ALLOW_APPROX_TOKENIZER=1` makes startup
+  possible without an exact tokenizer but does not fix `ApproxCounter`'s
+  under-counting; it is an explicit opt-in and logs at error level. Even an
+  exact `TOKENIZER_PATH` counts the gateway's own prompt representation
+  (`PER_MESSAGE_OVERHEAD` per message, tool JSON counting) rather than the
+  backend's chat template, so small estimation errors versus backend usage
+  remain possible.
 - **Queued/waiting disconnect detection:** relies on hyper dropping the handler
   future when the client connection closes while the handler awaits admission.
   Exercised by aborting reqwest tasks over HTTP/1.1.

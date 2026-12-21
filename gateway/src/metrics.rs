@@ -48,6 +48,8 @@ pub struct Metrics {
     /// 413 rejections for either an oversized body or a reservation that can
     /// never fit in the token budget.
     oversize_rejected_total: AtomicU64,
+    /// 413 rejections for a reservation exceeding BACKEND_CONTEXT_TOKENS.
+    context_rejected_total: AtomicU64,
     prompt_estimate_error_count: AtomicU64,
     /// Signed sum of (estimated prompt tokens - actual prompt tokens).
     prompt_estimate_error_sum: AtomicI64,
@@ -76,6 +78,7 @@ pub struct MetricsSnapshot {
     pub tokens_reserved: u64,
     pub tokens_available: u64,
     pub oversize_rejected_total: u64,
+    pub context_rejected_total: u64,
     pub prompt_estimate_error_count: u64,
     pub prompt_estimate_error_sum: i64,
     pub prompt_estimate_error_abs_sum: u64,
@@ -118,6 +121,7 @@ impl Metrics {
             tokens_reserved,
             tokens_available: self.token_budget.saturating_sub(tokens_reserved),
             oversize_rejected_total: self.oversize_rejected_total.load(Ordering::Relaxed),
+            context_rejected_total: self.context_rejected_total.load(Ordering::Relaxed),
             prompt_estimate_error_count: self.prompt_estimate_error_count.load(Ordering::Relaxed),
             prompt_estimate_error_sum: self.prompt_estimate_error_sum.load(Ordering::Relaxed),
             prompt_estimate_error_abs_sum: self
@@ -174,6 +178,10 @@ impl Metrics {
 
     pub(crate) fn record_oversize_rejected(&self) {
         self.oversize_rejected_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_context_rejected(&self) {
+        self.context_rejected_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn add_tokens_reserved(&self, tokens: u64) {
@@ -298,5 +306,19 @@ mod tests {
         assert_eq!(snapshot.admission_wait_count, 3);
         assert_eq!(snapshot.admission_wait_ms_sum, 47);
         assert_eq!(snapshot.admission_wait_ms_max, 35);
+    }
+
+    #[test]
+    fn rejection_counters_are_separate() {
+        let metrics = Metrics::new();
+        metrics.record_oversize_rejected();
+        metrics.record_context_rejected();
+        metrics.record_context_rejected();
+
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.oversize_rejected_total, 1);
+        assert_eq!(snapshot.context_rejected_total, 2);
+        assert_eq!(snapshot.rejected_total, 0);
+        assert_eq!(snapshot.queue_timeout_total, 0);
     }
 }

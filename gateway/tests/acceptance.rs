@@ -89,9 +89,14 @@ struct GatewaySettings {
     queue_wait_timeout_ms: u64,
     scheduler_aging_ms: u64,
     token_budget: u32,
+    backend_context_tokens: usize,
+    backend_parallel: Option<usize>,
+    allow_approx_tokenizer: bool,
     default_max_output_tokens: usize,
     max_output_tokens: usize,
     max_body_bytes: usize,
+    nonstream_timeout_ms: u64,
+    max_response_bytes: usize,
     tokenizer_path: Option<String>,
     per_message_overhead: usize,
 }
@@ -108,9 +113,15 @@ impl Default for GatewaySettings {
             // Default to slot-only mode so the Stage 1.5 tests keep exercising
             // the exact Stage 1.5 capacity behavior.
             token_budget: 0,
-            default_max_output_tokens: 256,
-            max_output_tokens: 1024,
+            backend_context_tokens: 0,
+            backend_parallel: None,
+            // Token-limit tests opt in explicitly with the approximate counter.
+            allow_approx_tokenizer: false,
+            default_max_output_tokens: 1024,
+            max_output_tokens: 2048,
             max_body_bytes: 1024 * 1024,
+            nonstream_timeout_ms: 180_000,
+            max_response_bytes: 8 * 1024 * 1024,
             tokenizer_path: None,
             per_message_overhead: 4,
         }
@@ -151,9 +162,14 @@ async fn spawn_gateway_with_settings(
         queue_wait_timeout: Duration::from_millis(settings.queue_wait_timeout_ms),
         scheduler_aging: Duration::from_millis(settings.scheduler_aging_ms),
         token_budget: settings.token_budget,
+        backend_context_tokens: settings.backend_context_tokens,
+        backend_parallel: settings.backend_parallel,
+        allow_approx_tokenizer: settings.allow_approx_tokenizer,
         default_max_output_tokens: settings.default_max_output_tokens,
         max_output_tokens: settings.max_output_tokens,
         max_body_bytes: settings.max_body_bytes,
+        nonstream_timeout: Duration::from_millis(settings.nonstream_timeout_ms),
+        max_response_bytes: settings.max_response_bytes,
         tokenizer_path: settings.tokenizer_path,
         per_message_overhead: settings.per_message_overhead,
     };
@@ -368,6 +384,77 @@ async fn spawn_usage_less_backend() -> TestServer {
     TestServer { addr, task }
 }
 
+/// Non-streaming request body (`stream: false`) with explicit mock token
+/// count and delay.
+fn nonstream_chat_body(content: &str, token_delay_ms: u64, token_count: usize) -> Value {
+    json!({
+        "model": "mock-model",
+        "messages": [{ "role": "user", "content": content }],
+        "stream": false,
+        "token_delay_ms": token_delay_ms,
+        "token_count": token_count
+    })
+}
+
+const CAPTURED_USAGE_JSON_BODY: &str = r#"{"id":"fixed","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":4}}"#;
+
+const USAGE_LESS_JSON_BODY: &str = r#"{"id":"no-usage","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#;
+
+/// Backend that records every forwarded JSON body and returns one fixed
+/// non-streaming completion with a 2xx status, a custom content type, and
+/// usage. Used to verify non-streaming header/status/body passthrough and that
+/// the gateway does not add `stream_options` to non-streaming requests.
+async fn json_capture_request(
+    axum::extract::State(captured): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
+    axum::Json(body): axum::Json<Value>,
+) -> impl axum::response::IntoResponse {
+    captured.lock().expect("capture lock").push(body);
+    (
+        axum::http::StatusCode::CREATED,
+        [("content-type", "application/json; charset=utf-8")],
+        CAPTURED_USAGE_JSON_BODY,
+    )
+}
+
+async fn spawn_json_capturing_backend() -> (TestServer, Arc<Mutex<Vec<Value>>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind JSON capturing backend");
+    let addr = listener
+        .local_addr()
+        .expect("JSON capturing backend address");
+    let app = axum::Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(json_capture_request),
+        )
+        .with_state(captured.clone());
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (TestServer { addr, task }, captured)
+}
+
+async fn spawn_usage_less_json_backend() -> TestServer {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind usage-less JSON backend");
+    let addr = listener
+        .local_addr()
+        .expect("usage-less JSON backend address");
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            ([("content-type", "application/json")], USAGE_LESS_JSON_BODY)
+        }),
+    );
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TestServer { addr, task }
+}
+
 async fn capture_request(
     axum::extract::State(captured): axum::extract::State<Arc<Mutex<Vec<Value>>>>,
     axum::Json(body): axum::Json<Value>,
@@ -527,6 +614,7 @@ async fn healthz_and_metrics_start_in_a_clean_state() {
             "tokens_reserved": 0,
             "tokens_available": 0,
             "oversize_rejected_total": 0,
+            "context_rejected_total": 0,
             "prompt_estimate_error_count": 0,
             "prompt_estimate_error_sum": 0,
             "prompt_estimate_error_abs_sum": 0,
@@ -1309,6 +1397,7 @@ async fn token_budget_bounds_concurrency_before_slots() {
             max_concurrent: 10,
             max_queue: 20,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -1357,6 +1446,7 @@ async fn reservation_over_budget_returns_413_quickly_without_taking_permits() {
             max_concurrent: 2,
             max_queue: 2,
             token_budget: 500,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -1364,7 +1454,8 @@ async fn reservation_over_budget_returns_413_quickly_without_taking_permits() {
     let client = Client::new();
     let url = gateway.url("/v1/chat/completions");
 
-    // 4000 chars -> 1000 prompt tokens + 4 overhead + 256 output cap = 1260 > 500.
+    // 4000 chars -> 1000 prompt tokens + 4 overhead + default 1024 output cap
+    // = 2028 > 500.
     let body = chat_body_with_content(&"x".repeat(4000), None, 1, 2);
     let started = Instant::now();
     let response = tokio::time::timeout(
@@ -1422,6 +1513,7 @@ async fn mixed_run_restores_token_budget_and_reservation_gauges() {
             max_concurrent: 4,
             max_queue: 4,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -1441,7 +1533,7 @@ async fn mixed_run_restores_token_budget_and_reservation_gauges() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("data: [DONE]"));
 
-    // Oversize: 4000 chars -> 1000 + 4 + 256 = 1260 > 1000.
+    // Oversize: 4000 chars -> 1000 + 4 + default 1024 = 2028 > 1000.
     let oversize = chat_body_with_content(&"z".repeat(4000), None, 1, 1);
     let (status, body) = send_body(&client, &url, &oversize).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -1507,6 +1599,7 @@ async fn disconnect_mid_stream_and_while_waiting_for_tokens_release_everything()
             max_concurrent: 2,
             max_queue: 2,
             token_budget: 600,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -1672,9 +1765,8 @@ async fn waste_and_estimate_error_metrics_match_mock_usage() {
         GatewaySettings {
             max_concurrent: 4,
             max_queue: 4,
-            token_budget: 2000,
-            default_max_output_tokens: 256,
-            max_output_tokens: 1024,
+            token_budget: 3000,
+            allow_approx_tokenizer: true,
             per_message_overhead: 4,
             ..GatewaySettings::default()
         },
@@ -1684,8 +1776,8 @@ async fn waste_and_estimate_error_metrics_match_mock_usage() {
     let url = gateway.url("/v1/chat/completions");
 
     // Request 1: "hello world" (11 chars -> ceil(11/4)=3, +4 = 7 estimated).
-    // No max_tokens -> output_cap 256 -> reservation 263.
-    // Mock usage: prompt=2 words, completion=4 -> waste 263-6=257; error 7-2=5.
+    // No max_tokens -> default output cap 1024 -> reservation 1031.
+    // Mock usage: prompt=2 words, completion=4 -> waste 1031-6=1025; error 7-2=5.
     let (status, body) = send_body(
         &client,
         &url,
@@ -1708,8 +1800,8 @@ async fn waste_and_estimate_error_metrics_match_mock_usage() {
     assert!(body.contains("data: [DONE]"));
 
     // Request 3: "a b c d e f" (11 chars -> 3, +4 = 7 estimated).
-    // max_tokens=5000 clamps to MAX_OUTPUT_TOKENS=1024 -> reservation 1031.
-    // Mock usage: prompt=6, completion=2 -> waste 1031-8=1023; error 7-6=1.
+    // max_tokens=5000 clamps to MAX_OUTPUT_TOKENS=2048 -> reservation 2055.
+    // Mock usage: prompt=6, completion=2 -> waste 2055-8=2047; error 7-6=1.
     let (status, body) = send_body(
         &client,
         &url,
@@ -1740,10 +1832,10 @@ async fn waste_and_estimate_error_metrics_match_mock_usage() {
     assert_eq!(metrics["prompt_estimate_error_sum"], 5);
     // 5 + 5 + 1 + 6 = 17
     assert_eq!(metrics["prompt_estimate_error_abs_sum"], 17);
-    // 257 + 12 + 1023 + 13 = 1305
-    assert_eq!(metrics["reservation_waste_total"], 1305);
+    // 1025 + 12 + 2047 + 13 = 3097
+    assert_eq!(metrics["reservation_waste_total"], 3097);
     assert_eq!(metrics["tokens_reserved"], 0);
-    assert_eq!(metrics["tokens_available"], 2000);
+    assert_eq!(metrics["tokens_available"], 3000);
     assert_eq!(metrics["in_flight"], 0);
     assert_eq!(metrics["queued"], 0);
 }
@@ -1756,7 +1848,9 @@ async fn completed_response_without_usage_counts_usage_missing() {
         GatewaySettings {
             max_concurrent: 1,
             max_queue: 0,
-            token_budget: 1000,
+            // Default output cap is 1024, so the reservation is above 1000.
+            token_budget: 2000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -1788,7 +1882,7 @@ async fn completed_response_without_usage_counts_usage_missing() {
     assert_eq!(metrics["prompt_estimate_error_abs_sum"], 0);
     assert_eq!(metrics["reservation_waste_total"], 0);
     assert_eq!(metrics["tokens_reserved"], 0);
-    assert_eq!(metrics["tokens_available"], 1000);
+    assert_eq!(metrics["tokens_available"], 2000);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1798,7 +1892,9 @@ async fn body_too_large_returns_413_before_admission() {
         mock.addr,
         GatewaySettings {
             max_body_bytes: 256,
-            token_budget: 1000,
+            // Default output cap is 1024, so the reservation is above 1000.
+            token_budget: 2000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -1841,7 +1937,7 @@ async fn body_too_large_returns_413_before_admission() {
     assert_eq!(rejected["rejected_total"], 0);
     assert_eq!(outcome_sum(&rejected), 0);
     assert_eq!(rejected["tokens_reserved"], 0);
-    assert_eq!(rejected["tokens_available"], 1000);
+    assert_eq!(rejected["tokens_available"], 2000);
     assert_eq!(rejected["usage_missing_total"], 0);
     let stats = get_json(&client, &mock.url("/stats")).await;
     assert_eq!(
@@ -1869,6 +1965,7 @@ async fn invalid_json_and_invalid_requests_return_400_without_taking_permits() {
         mock.addr,
         GatewaySettings {
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -1981,8 +2078,9 @@ async fn slot_only_mode_behaves_like_stage_1_5() {
     let client = Client::new();
     let url = gateway.url("/v1/chat/completions");
 
-    // Each reservation is 1260 tokens, which would exceed any small budget;
-    // with TOKEN_BUDGET=0 it is ignored and only the two slots limit admission.
+    // Each reservation is 2028 tokens (4000 chars -> 1000 + 4 overhead +
+    // default output cap 1024), which would exceed any small budget; with
+    // TOKEN_BUDGET=0 it is ignored and only the two slots limit admission.
     let large_body = chat_body_with_content(&"x".repeat(4000), None, 60, 3);
     let requests = (0..5).map(|_| {
         let client = client.clone();
@@ -2025,6 +2123,7 @@ async fn forwarded_max_tokens_enforces_reservation_cap_and_default() {
             max_concurrent: 4,
             max_queue: 4,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             default_max_output_tokens: 6,
             max_output_tokens: 8,
             ..GatewaySettings::default()
@@ -2099,6 +2198,7 @@ async fn max_completion_tokens_only_is_treated_as_output_cap() {
             max_concurrent: 4,
             max_queue: 4,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             default_max_output_tokens: 6,
             max_output_tokens: 8,
             ..GatewaySettings::default()
@@ -2220,6 +2320,7 @@ async fn queue_wait_timeout_returns_503_with_retry_after_and_no_outcome() {
             max_concurrent: 2,
             max_queue: 1,
             token_budget: 600,
+            allow_approx_tokenizer: true,
             queue_wait_timeout_ms: 60,
             ..GatewaySettings::default()
         },
@@ -2372,7 +2473,9 @@ async fn upstream_500_status_is_passed_through_and_counted_as_upstream_error() {
         GatewaySettings {
             max_concurrent: 1,
             max_queue: 0,
-            token_budget: 1000,
+            // Default output cap is 1024, so the reservation is above 1000.
+            token_budget: 2000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -2418,7 +2521,7 @@ async fn upstream_500_status_is_passed_through_and_counted_as_upstream_error() {
     assert_eq!(metrics["prompt_estimate_error_abs_sum"], 0);
     assert_eq!(metrics["reservation_waste_total"], 0);
     assert_eq!(metrics["tokens_reserved"], 0);
-    assert_eq!(metrics["tokens_available"], 1000);
+    assert_eq!(metrics["tokens_available"], 2000);
     assert_eq!(metrics["queued"], 0);
     assert_eq!(metrics["rejected_total"], 0);
     assert_eq!(metrics["queue_timeout_total"], 0);
@@ -2451,6 +2554,7 @@ async fn tools_definition_tokens_are_added_to_prompt_reservation() {
             max_concurrent: 2,
             max_queue: 2,
             token_budget: 2000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -2536,6 +2640,7 @@ async fn tool_call_messages_with_null_or_missing_content_are_accepted_and_counte
             max_concurrent: 2,
             max_queue: 2,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -2637,6 +2742,7 @@ async fn content_array_text_parts_are_accepted_and_counted() {
             max_concurrent: 2,
             max_queue: 2,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -2700,6 +2806,7 @@ async fn image_url_content_part_is_rejected_with_invalid_request() {
         mock.addr,
         GatewaySettings {
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             ..GatewaySettings::default()
         },
     )
@@ -2764,6 +2871,7 @@ async fn hol_skip_ahead_runs_small_requests_before_long_and_zero_aging_keeps_fif
             max_concurrent: 2,
             max_queue: 8,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             scheduler_aging_ms: 10_000,
             ..GatewaySettings::default()
         },
@@ -2857,6 +2965,7 @@ async fn hol_skip_ahead_runs_small_requests_before_long_and_zero_aging_keeps_fif
             max_concurrent: 2,
             max_queue: 8,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             scheduler_aging_ms: 0,
             ..GatewaySettings::default()
         },
@@ -2953,6 +3062,7 @@ async fn aging_prevents_starvation_of_big_request_under_continuous_small_stream(
             max_concurrent: 8,
             max_queue: 64,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             scheduler_aging_ms: 200,
             ..GatewaySettings::default()
         },
@@ -3073,6 +3183,7 @@ async fn cancelling_queued_aged_head_unblocks_followers_and_clears_queued() {
             max_concurrent: 4,
             max_queue: 8,
             token_budget: 1000,
+            allow_approx_tokenizer: true,
             scheduler_aging_ms: 100,
             ..GatewaySettings::default()
         },
@@ -3174,4 +3285,690 @@ async fn cancelling_queued_aged_head_unblocks_followers_and_clears_queued() {
     assert_eq!(metrics["tokens_reserved"], 0);
     assert_eq!(metrics["tokens_available"], 1000);
     assert_eq!(outcome_sum(&metrics), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_cap_rejects_before_admission_even_with_zero_token_budget() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            max_concurrent: 1,
+            max_queue: 0,
+            token_budget: 0,
+            backend_context_tokens: 100,
+            allow_approx_tokenizer: true,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    // Streaming and non-streaming requests whose 200-token reservation exceeds
+    // BACKEND_CONTEXT_TOKENS=100 are rejected before admission even though
+    // TOKEN_BUDGET=0 disables token-budget limiting.
+    let (status, body) = send_body(&client, &url, &reservation_200_body(0, 2)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let error: Value = serde_json::from_str(&body).expect("413 body should be JSON");
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert_eq!(error["error"]["code"], "context_exceeded");
+    assert!(error["error"]["message"]
+        .as_str()
+        .is_some_and(|message| !message.is_empty()));
+
+    let mut nonstream_oversize = reservation_200_body(0, 2);
+    nonstream_oversize["stream"] = json!(false);
+    let (status, body) = send_body(&client, &url, &nonstream_oversize).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let error: Value = serde_json::from_str(&body).expect("413 body should be JSON");
+    assert_eq!(error["error"]["code"], "context_exceeded");
+
+    let rejected = get_json(&client, &gateway.url("/metrics")).await;
+    assert_eq!(rejected["context_rejected_total"], 2);
+    assert_eq!(
+        rejected["oversize_rejected_total"], 0,
+        "context rejections must use the separate counter"
+    );
+    assert_eq!(rejected["rejected_total"], 0);
+    assert_eq!(rejected["queue_timeout_total"], 0);
+    assert_eq!(rejected["in_flight"], 0);
+    assert_eq!(rejected["queued"], 0);
+    assert_eq!(rejected["tokens_reserved"], 0);
+    assert_eq!(rejected["tokens_available"], 0);
+    assert_eq!(rejected["completed_total"], 0);
+    assert_eq!(rejected["cancelled_total"], 0);
+    assert_eq!(rejected["upstream_error_total"], 0);
+    assert_eq!(rejected["timeout_total"], 0);
+    assert_eq!(outcome_sum(&rejected), 0);
+    assert_eq!(rejected["usage_missing_total"], 0);
+    assert_eq!(rejected["prompt_estimate_error_count"], 0);
+    assert_eq!(rejected["prompt_estimate_error_sum"], 0);
+    assert_eq!(rejected["prompt_estimate_error_abs_sum"], 0);
+    assert_eq!(rejected["reservation_waste_total"], 0);
+    let untouched = get_json(&client, &mock.url("/stats")).await;
+    assert_eq!(untouched["current"], 0);
+    assert_eq!(untouched["max_observed"], 0);
+
+    // A reservation exactly at the cap is admitted and completes normally.
+    let (status, body) = send_body(&client, &url, &reservation_100_body(0, 2)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data: [DONE]"));
+
+    let settled = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(settled["context_rejected_total"], 2);
+    assert_eq!(settled["oversize_rejected_total"], 0);
+    assert_eq!(settled["tokens_reserved"], 0);
+    assert_eq!(settled["tokens_available"], 0);
+    assert_eq!(outcome_sum(&settled), 1);
+    let stats = get_json(&client, &mock.url("/stats")).await;
+    assert_eq!(stats["current"], 0);
+    assert_eq!(stats["max_observed"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn context_cap_is_checked_before_token_budget_and_counted_separately() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            max_concurrent: 2,
+            max_queue: 2,
+            token_budget: 1000,
+            backend_context_tokens: 500,
+            allow_approx_tokenizer: true,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    // Reservation 600 exceeds the tighter context cap (500) but fits the
+    // token budget (1000): the context check wins and counts separately.
+    let (status, body) = send_body(&client, &url, &reservation_600_body(0, 2)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let error: Value = serde_json::from_str(&body).expect("413 body should be JSON");
+    assert_eq!(error["error"]["code"], "context_exceeded");
+
+    let rejected = get_json(&client, &gateway.url("/metrics")).await;
+    assert_eq!(rejected["context_rejected_total"], 1);
+    assert_eq!(rejected["oversize_rejected_total"], 0);
+    assert_eq!(rejected["tokens_reserved"], 0);
+    assert_eq!(rejected["tokens_available"], 1000);
+    assert_eq!(outcome_sum(&rejected), 0);
+
+    let untouched = get_json(&client, &mock.url("/stats")).await;
+    assert_eq!(untouched["max_observed"], 0);
+
+    // Reservation 400 fits both limits.
+    let (status, body) = send_body(&client, &url, &reservation_400_body(0, 2)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data: [DONE]"));
+
+    let settled = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(settled["context_rejected_total"], 1);
+    assert_eq!(settled["oversize_rejected_total"], 0);
+    assert_eq!(settled["tokens_reserved"], 0);
+    assert_eq!(settled["tokens_available"], 1000);
+    assert_eq!(outcome_sum(&settled), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_streaming_variants_use_json_usage_and_same_metrics() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(mock.addr, GatewaySettings::default()).await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    // Explicit stream:false returns one JSON completion with usage.
+    let response = client
+        .post(&url)
+        .json(&nonstream_chat_body("hello world", 0, 4))
+        .send()
+        .await
+        .expect("non-streaming request should connect");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let text = response.text().await.expect("JSON body should be readable");
+    let json: Value = serde_json::from_str(&text).expect("body should be JSON");
+    assert_eq!(json["object"], "chat.completion");
+    assert_eq!(
+        json["choices"][0]["message"]["content"],
+        "tok0 tok1 tok2 tok3 "
+    );
+    assert_eq!(json["usage"]["prompt_tokens"], 2);
+    assert_eq!(json["usage"]["completion_tokens"], 4);
+
+    // Absent and null stream also mean non-stream.
+    let variants: Vec<(&str, Option<Value>)> = vec![
+        ("absent", None),
+        ("null", Some(Value::Null)),
+        ("false", Some(json!(false))),
+    ];
+    for (name, stream) in variants {
+        let mut body = nonstream_chat_body("hello world", 0, 1);
+        match stream {
+            Some(value) => body["stream"] = value,
+            None => {
+                body.as_object_mut()
+                    .expect("request body object")
+                    .remove("stream");
+            }
+        }
+        let response = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("{name} non-stream request failed: {error}"));
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json"),
+            "{name} should return a JSON completion"
+        );
+        let text = response.text().await.expect("JSON body should be readable");
+        let json: Value = serde_json::from_str(&text).expect("body should be JSON");
+        assert_eq!(json["object"], "chat.completion", "{name}");
+        assert_eq!(json["choices"][0]["message"]["content"], "tok0 ", "{name}");
+        assert_eq!(json["usage"]["prompt_tokens"], 2, "{name}");
+        assert_eq!(json["usage"]["completion_tokens"], 1, "{name}");
+    }
+
+    // stream:true still uses the SSE path unchanged.
+    let response = client
+        .post(&url)
+        .json(&chat_body(0, 1))
+        .send()
+        .await
+        .expect("streaming request should connect");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let text = response.text().await.expect("SSE body should be readable");
+    assert!(text.contains("tok0"));
+    assert!(text.contains("data: [DONE]"));
+
+    let metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 5 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(metrics["cancelled_total"], 0);
+    assert_eq!(metrics["upstream_error_total"], 0);
+    assert_eq!(metrics["timeout_total"], 0);
+    assert_eq!(outcome_sum(&metrics), 5);
+    assert_eq!(metrics["usage_missing_total"], 0);
+    assert_eq!(metrics["prompt_estimate_error_count"], 5);
+    // Each request estimates 7 prompt tokens and the mock uses 2 -> +5 each.
+    assert_eq!(metrics["prompt_estimate_error_sum"], 25);
+    assert_eq!(metrics["prompt_estimate_error_abs_sum"], 25);
+    // stream:false token_count=4: 1031 - (2 + 4) = 1025.
+    // The other four: 1031 - (2 + 1) = 1028 each. Total 1025 + 4112 = 5137.
+    assert_eq!(metrics["reservation_waste_total"], 5137);
+    assert_eq!(metrics["tokens_reserved"], 0);
+    assert_eq!(metrics["tokens_available"], 0);
+    assert_eq!(metrics["queued"], 0);
+    assert_eq!(metrics["context_rejected_total"], 0);
+    assert_eq!(metrics["oversize_rejected_total"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_streaming_forwards_without_stream_options_and_preserves_passthrough() {
+    let (backend, captured) = spawn_json_capturing_backend().await;
+    let gateway = spawn_gateway_with_settings(
+        backend.addr,
+        GatewaySettings {
+            max_concurrent: 4,
+            max_queue: 4,
+            token_budget: 2000,
+            allow_approx_tokenizer: true,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    let variants: Vec<(&str, Option<Value>)> = vec![
+        ("absent", None),
+        ("null", Some(Value::Null)),
+        ("false", Some(json!(false))),
+        ("string", Some(json!("true"))),
+    ];
+    for (name, stream) in &variants {
+        let mut body = json!({
+            "model": "mock-model",
+            "messages": [{ "role": "user", "content": "hello world" }]
+        });
+        if let Some(value) = stream {
+            body["stream"] = value.clone();
+        }
+        let response = client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("{name} request failed: {error}"));
+        assert_eq!(response.status().as_u16(), 201, "{name}");
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json; charset=utf-8"),
+            "{name}"
+        );
+        let text = response.text().await.expect("body should be readable");
+        assert_eq!(text, CAPTURED_USAGE_JSON_BODY, "{name}");
+    }
+
+    {
+        let captured = captured.lock().expect("capture lock");
+        assert_eq!(captured.len(), 4);
+        assert!(captured[0].get("stream").is_none());
+        assert!(captured[1]["stream"].is_null());
+        assert_eq!(captured[2]["stream"], false);
+        assert_eq!(captured[3]["stream"], "true");
+        for body in captured.iter() {
+            assert!(
+                body.get("stream_options").is_none(),
+                "non-streaming requests must not get stream_options: {body}"
+            );
+            assert_eq!(body["max_tokens"], 1024);
+            assert!(body.get("max_completion_tokens").is_none());
+        }
+    }
+
+    let metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 4 && metrics["in_flight"] == 0
+    })
+    .await;
+    // 201 is 2xx -> Completed. Fixed usage is 2 prompt + 4 completion.
+    // Estimated prompt is 7 (5 error), reservation 1031 (1025 waste).
+    assert_eq!(metrics["completed_total"], 4);
+    assert_eq!(metrics["cancelled_total"], 0);
+    assert_eq!(metrics["upstream_error_total"], 0);
+    assert_eq!(metrics["timeout_total"], 0);
+    assert_eq!(outcome_sum(&metrics), 4);
+    assert_eq!(metrics["usage_missing_total"], 0);
+    assert_eq!(metrics["prompt_estimate_error_count"], 4);
+    assert_eq!(metrics["prompt_estimate_error_sum"], 20);
+    assert_eq!(metrics["prompt_estimate_error_abs_sum"], 20);
+    assert_eq!(metrics["reservation_waste_total"], 4100);
+    assert_eq!(metrics["tokens_reserved"], 0);
+    assert_eq!(metrics["tokens_available"], 2000);
+    assert_eq!(metrics["queued"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_streaming_missing_usage_counts_usage_missing() {
+    let backend = spawn_usage_less_json_backend().await;
+    let gateway = spawn_gateway_with_settings(backend.addr, GatewaySettings::default()).await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    let response = client
+        .post(&url)
+        .json(&nonstream_chat_body("hello world", 0, 2))
+        .send()
+        .await
+        .expect("non-streaming request should connect");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let text = response.text().await.expect("body should be readable");
+    assert_eq!(text, USAGE_LESS_JSON_BODY);
+
+    let metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(metrics["usage_missing_total"], 1);
+    assert_eq!(metrics["prompt_estimate_error_count"], 0);
+    assert_eq!(metrics["prompt_estimate_error_sum"], 0);
+    assert_eq!(metrics["prompt_estimate_error_abs_sum"], 0);
+    assert_eq!(metrics["reservation_waste_total"], 0);
+    assert_eq!(metrics["tokens_reserved"], 0);
+    assert_eq!(metrics["cancelled_total"], 0);
+    assert_eq!(metrics["upstream_error_total"], 0);
+    assert_eq!(metrics["timeout_total"], 0);
+    assert_eq!(outcome_sum(&metrics), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_streaming_non_2xx_is_passed_through_and_counts_upstream_error() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            max_concurrent: 1,
+            max_queue: 0,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    let mut body = nonstream_chat_body("hello world", 0, 2);
+    body["status_code"] = json!(503);
+    let response = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .expect("faulted non-streaming request should connect");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    let text = response.text().await.expect("body should be readable");
+    let parsed: Value = serde_json::from_str(&text).expect("body should be JSON");
+    assert_eq!(parsed["object"], "chat.completion");
+    // The mock's non-2xx body still carries usage; the gateway must ignore it.
+    assert_eq!(parsed["usage"]["completion_tokens"], 2);
+
+    let metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["upstream_error_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(metrics["completed_total"], 0);
+    assert_eq!(metrics["cancelled_total"], 0);
+    assert_eq!(metrics["timeout_total"], 0);
+    assert_eq!(outcome_sum(&metrics), 1);
+    assert_eq!(metrics["usage_missing_total"], 0);
+    assert_eq!(metrics["prompt_estimate_error_count"], 0);
+    assert_eq!(metrics["prompt_estimate_error_sum"], 0);
+    assert_eq!(metrics["prompt_estimate_error_abs_sum"], 0);
+    assert_eq!(metrics["reservation_waste_total"], 0);
+    assert_eq!(metrics["tokens_reserved"], 0);
+
+    // Capacity is reusable after the error.
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_body(&client, &url, &nonstream_chat_body("hello world", 0, 1)),
+    )
+    .await
+    .expect("slot should be reusable after a non-streaming upstream error");
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("body should be JSON");
+    assert_eq!(parsed["object"], "chat.completion");
+
+    let final_metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(final_metrics["upstream_error_total"], 1);
+    assert_eq!(outcome_sum(&final_metrics), 2);
+    assert_eq!(final_metrics["usage_missing_total"], 0);
+    assert_eq!(final_metrics["prompt_estimate_error_count"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_streaming_response_too_large_returns_502_and_releases_slot() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            max_concurrent: 1,
+            max_queue: 0,
+            max_response_bytes: 1024,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    // 200 tokens make the JSON completion well over 1024 bytes.
+    let (status, body) =
+        send_body(&client, &url, &nonstream_chat_body("hello world", 0, 200)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let error: Value = serde_json::from_str(&body).expect("502 body should be JSON");
+    assert_eq!(error["error"]["type"], "upstream_error");
+    assert_eq!(error["error"]["code"], "response_too_large");
+    assert!(error["error"]["message"]
+        .as_str()
+        .is_some_and(|message| !message.is_empty()));
+
+    let metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["upstream_error_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(metrics["completed_total"], 0);
+    assert_eq!(metrics["cancelled_total"], 0);
+    assert_eq!(metrics["timeout_total"], 0);
+    assert_eq!(outcome_sum(&metrics), 1);
+    assert_eq!(metrics["usage_missing_total"], 0);
+    assert_eq!(metrics["prompt_estimate_error_count"], 0);
+    assert_eq!(metrics["prompt_estimate_error_sum"], 0);
+    assert_eq!(metrics["prompt_estimate_error_abs_sum"], 0);
+    assert_eq!(metrics["reservation_waste_total"], 0);
+    assert_eq!(metrics["tokens_reserved"], 0);
+    let mock_settled = wait_for_mock_stats(&client, &mock, |stats| stats["current"] == 0).await;
+    assert_eq!(mock_settled["current"], 0);
+    assert_eq!(mock_settled["max_observed"], 1);
+
+    // The slot is reusable for a response that fits the limit.
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_body(&client, &url, &nonstream_chat_body("hello world", 0, 1)),
+    )
+    .await
+    .expect("slot should be reusable after an oversized response");
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("body should be JSON");
+    assert_eq!(parsed["object"], "chat.completion");
+
+    let final_metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(final_metrics["upstream_error_total"], 1);
+    assert_eq!(outcome_sum(&final_metrics), 2);
+    assert_eq!(final_metrics["usage_missing_total"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_streaming_total_deadline_covers_headers_and_body_and_releases_capacity() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            max_concurrent: 1,
+            max_queue: 0,
+            nonstream_timeout_ms: 300,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    // 1. Headers delayed well past the total deadline -> 504 before headers.
+    let mut header_stall = nonstream_chat_body("hello world", 0, 1);
+    header_stall["header_delay_ms"] = json!(2_000);
+    let started = Instant::now();
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_body(&client, &url, &header_stall),
+    )
+    .await
+    .expect("header deadline should fire before the test safety timeout");
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    let error: Value = serde_json::from_str(&body).expect("504 body should be JSON");
+    assert_eq!(error["error"]["type"], "timeout_error");
+    assert_eq!(error["error"]["code"], "backend_timeout");
+    assert!(elapsed >= Duration::from_millis(200), "elapsed {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "header timeout took {elapsed:?}; it must not wait for the 2s header delay"
+    );
+    wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["timeout_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    wait_for_mock_stats(&client, &mock, |stats| stats["current"] == 0).await;
+
+    // 2. Headers arrive after 200ms, then the body never completes. With a
+    // single 300ms total deadline the 504 fires around 300ms; a deadline
+    // restarted after headers would fire at 500ms.
+    let mut body_stall = nonstream_chat_body("hello world", 0, 1);
+    body_stall["header_delay_ms"] = json!(200);
+    body_stall["stall_after_tokens"] = json!(0);
+    let started = Instant::now();
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_body(&client, &url, &body_stall),
+    )
+    .await
+    .expect("body deadline should fire before the test safety timeout");
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    let error: Value = serde_json::from_str(&body).expect("504 body should be JSON");
+    assert_eq!(error["error"]["type"], "timeout_error");
+    assert_eq!(error["error"]["code"], "backend_timeout");
+    assert!(elapsed >= Duration::from_millis(250), "elapsed {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "non-streaming deadline took {elapsed:?}; one total deadline must cover headers and body"
+    );
+
+    let timed_out = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["timeout_total"] == 2 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(timed_out["completed_total"], 0);
+    assert_eq!(timed_out["cancelled_total"], 0);
+    assert_eq!(timed_out["upstream_error_total"], 0);
+    assert_eq!(outcome_sum(&timed_out), 2);
+    assert_eq!(timed_out["usage_missing_total"], 0);
+    assert_eq!(timed_out["prompt_estimate_error_count"], 0);
+    assert_eq!(timed_out["reservation_waste_total"], 0);
+    assert_eq!(timed_out["tokens_reserved"], 0);
+    let mock_settled = wait_for_mock_stats(&client, &mock, |stats| stats["current"] == 0).await;
+    assert_eq!(mock_settled["current"], 0);
+    assert_eq!(mock_settled["max_observed"], 1);
+
+    // The only slot must be reusable immediately after the timeouts.
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_body(&client, &url, &nonstream_chat_body("hello world", 0, 1)),
+    )
+    .await
+    .expect("slot should be reusable after non-streaming timeouts");
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("body should be JSON");
+    assert_eq!(parsed["object"], "chat.completion");
+
+    let final_metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(final_metrics["timeout_total"], 2);
+    assert_eq!(outcome_sum(&final_metrics), 3);
+    assert_eq!(final_metrics["cancelled_total"], 0);
+    assert_eq!(final_metrics["upstream_error_total"], 0);
+    assert_eq!(final_metrics["usage_missing_total"], 0);
+    assert_eq!(final_metrics["prompt_estimate_error_count"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_streaming_client_disconnect_cancels_upstream_and_counts_cancelled() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            max_concurrent: 1,
+            max_queue: 0,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+    let url = gateway.url("/v1/chat/completions");
+
+    // Headers arrive immediately, but the buffered body needs ~10 seconds.
+    let request = spawn_body_request(&client, &url, nonstream_chat_body("hello world", 100, 100));
+    wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["in_flight"] == 1 && metrics["queued"] == 0
+    })
+    .await;
+    wait_for_mock_stats(&client, &mock, |stats| stats["current"] == 1).await;
+
+    request.abort();
+    match request.await {
+        Err(error) => assert!(error.is_cancelled(), "client task should be cancelled"),
+        Ok(_) => panic!("client task should have been cancelled"),
+    }
+
+    let released = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["in_flight"] == 0 && metrics["cancelled_total"] == 1
+    })
+    .await;
+    assert_eq!(released["completed_total"], 0);
+    assert_eq!(released["upstream_error_total"], 0);
+    assert_eq!(released["timeout_total"], 0);
+    assert_eq!(outcome_sum(&released), 1);
+    assert_eq!(released["usage_missing_total"], 0);
+    assert_eq!(released["prompt_estimate_error_count"], 0);
+    assert_eq!(released["prompt_estimate_error_sum"], 0);
+    assert_eq!(released["prompt_estimate_error_abs_sum"], 0);
+    assert_eq!(released["reservation_waste_total"], 0);
+    assert_eq!(released["tokens_reserved"], 0);
+    assert_eq!(released["queued"], 0);
+    let mock_cancelled = wait_for_mock_stats(&client, &mock, |stats| stats["current"] == 0).await;
+    assert_eq!(mock_cancelled["current"], 0);
+    assert_eq!(mock_cancelled["max_observed"], 1);
+
+    // The cancelled request's slot is immediately reusable.
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_body(&client, &url, &nonstream_chat_body("hello world", 0, 1)),
+    )
+    .await
+    .expect("fresh request should not wait for the cancelled non-streaming request");
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("body should be JSON");
+    assert_eq!(parsed["object"], "chat.completion");
+
+    let final_metrics = wait_for_metrics(&client, &gateway, |metrics| {
+        metrics["completed_total"] == 1 && metrics["in_flight"] == 0
+    })
+    .await;
+    assert_eq!(final_metrics["cancelled_total"], 1);
+    assert_eq!(outcome_sum(&final_metrics), 2);
+    assert_eq!(final_metrics["usage_missing_total"], 0);
+    assert_eq!(final_metrics["prompt_estimate_error_count"], 1);
 }

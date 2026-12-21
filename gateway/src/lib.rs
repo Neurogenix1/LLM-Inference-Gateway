@@ -39,6 +39,11 @@ pub fn router(config: Config) -> Result<Router, Box<dyn std::error::Error + Send
 }
 
 fn build_state(config: Config) -> Result<AppState, Box<dyn std::error::Error + Send + Sync>> {
+    // Defense in depth: callers may build Config directly rather than through
+    // from_env(), so enforce the tokenizer policy again before selecting the
+    // counter used for admission limits.
+    config.validate_tokenizer_policy()?;
+
     let client = reqwest::Client::builder()
         // Bound only connection establishment. There is deliberately no total
         // request timeout because streaming completions may legitimately run
@@ -49,9 +54,15 @@ fn build_state(config: Config) -> Result<AppState, Box<dyn std::error::Error + S
     let token_counter: Arc<dyn TokenCounter> = match config.tokenizer_path.as_deref() {
         Some(path) => Arc::new(HfTokenCounter::from_file(path)?),
         None => {
-            tracing::warn!(
-                "TOKENIZER_PATH is not set; using ApproxCounter (characters / 4, rounded up) for prompt token estimates"
-            );
+            if config.token_budget > 0 || config.backend_context_tokens > 0 {
+                tracing::error!(
+                    "TOKENIZER_PATH is not set; ALLOW_APPROX_TOKENIZER=1 allows ApproxCounter, which under-counts non-English text (Persian ~2.3x, code ~1.5x)"
+                );
+            } else {
+                tracing::warn!(
+                    "TOKENIZER_PATH is not set; using ApproxCounter (characters / 4, rounded up) for prompt token estimates"
+                );
+            }
             Arc::new(ApproxCounter)
         }
     };
@@ -110,6 +121,12 @@ pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Sen
         max_concurrent = config.max_concurrent,
         max_queue = config.max_queue,
         token_budget = config.token_budget,
+        backend_context_tokens = config.backend_context_tokens,
+        backend_parallel = ?config.backend_parallel,
+        default_max_output_tokens = config.default_max_output_tokens,
+        max_output_tokens = config.max_output_tokens,
+        nonstream_timeout_ms = config.nonstream_timeout.as_millis() as u64,
+        max_response_bytes = config.max_response_bytes,
         header_timeout_ms = config.header_timeout.as_millis() as u64,
         idle_timeout_ms = config.idle_timeout.as_millis() as u64,
         queue_wait_timeout_ms = config.queue_wait_timeout.as_millis() as u64,
@@ -180,5 +197,40 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn tokenizer_policy_is_enforced_for_directly_constructed_config() {
+        let config = Config::from_lookup(|_| None).expect("default config");
+        // Both limits disabled: no refusal even without a tokenizer and no
+        // approximate-counter opt-in.
+        assert!(build_state(config.clone()).is_ok());
+
+        // Directly mutating Config bypasses from_lookup(), so build_state must
+        // enforce the policy itself for each limit independently.
+        let mut token_limited = config.clone();
+        token_limited.token_budget = 1000;
+        token_limited.allow_approx_tokenizer = false;
+        let error = match build_state(token_limited.clone()) {
+            Ok(_) => panic!("TOKEN_BUDGET without tokenizer or opt-in must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("TOKENIZER_PATH"), "{error}");
+        assert!(error.contains("ALLOW_APPROX_TOKENIZER"), "{error}");
+
+        let mut context_limited = config.clone();
+        context_limited.backend_context_tokens = 100;
+        context_limited.allow_approx_tokenizer = false;
+        let error = match build_state(context_limited.clone()) {
+            Ok(_) => panic!("BACKEND_CONTEXT_TOKENS without tokenizer or opt-in must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("TOKENIZER_PATH"), "{error}");
+
+        // Explicit opt-in keeps ApproxCounter and starts.
+        token_limited.allow_approx_tokenizer = true;
+        assert!(build_state(token_limited).is_ok());
+        context_limited.allow_approx_tokenizer = true;
+        assert!(build_state(context_limited).is_ok());
     }
 }

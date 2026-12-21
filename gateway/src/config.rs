@@ -17,12 +17,23 @@ pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_QUEUE_WAIT_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_SCHEDULER_AGING_MS: u64 = 2_000;
 pub const DEFAULT_TOKEN_BUDGET: u32 = 0;
+/// Default per-request backend context cap; zero disables the cap.
+pub const DEFAULT_BACKEND_CONTEXT_TOKENS: usize = 0;
+/// Default total deadline for non-streaming requests (headers plus body).
+pub const DEFAULT_NONSTREAM_TIMEOUT_MS: u64 = 180_000;
 /// Default for `DEFAULT_MAX_OUTPUT_TOKENS`: output cap used when a request
 /// omits `max_tokens`.
-pub const DEFAULT_OUTPUT_TOKENS: usize = 256;
+///
+/// WHY 1024: reasoning models spend output tokens on internal reasoning before
+/// producing visible content; small caps (for example 256) can yield empty
+/// content.
+pub const DEFAULT_OUTPUT_TOKENS: usize = 1024;
 /// Default for `MAX_OUTPUT_TOKENS`: hard cap applied to every output cap.
-pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 1024;
+/// Kept above the default output cap so reasoning models have room to answer.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 2048;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Default cap for a buffered non-streaming response body.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PER_MESSAGE_OVERHEAD: usize = 4;
 
 #[derive(Debug, Clone)]
@@ -38,9 +49,23 @@ pub struct Config {
     /// barrier. Zero means strict FIFO.
     pub scheduler_aging: Duration,
     pub token_budget: u32,
+    /// Per-request context cap checked against prompt plus output cap. Zero
+    /// disables the cap.
+    pub backend_context_tokens: usize,
+    /// Optional backend parallel-slot count used to reject configurations
+    /// where the gateway could queue more in-flight work than the backend can
+    /// run in parallel.
+    pub backend_parallel: Option<usize>,
+    /// Allow `ApproxCounter` when token limits are active. Off by default
+    /// because the estimate under-counts non-English text.
+    pub allow_approx_tokenizer: bool,
     pub default_max_output_tokens: usize,
     pub max_output_tokens: usize,
     pub max_body_bytes: usize,
+    /// Total deadline for buffered non-streaming responses: headers + body.
+    pub nonstream_timeout: Duration,
+    /// Maximum buffered non-streaming upstream response body size.
+    pub max_response_bytes: usize,
     pub tokenizer_path: Option<String>,
     pub per_message_overhead: usize,
 }
@@ -120,6 +145,46 @@ impl Config {
         }
         let token_budget = raw_token_budget as u32;
 
+        let backend_context_tokens: usize = parse_number(
+            &lookup,
+            "BACKEND_CONTEXT_TOKENS",
+            DEFAULT_BACKEND_CONTEXT_TOKENS,
+        )?;
+        if backend_context_tokens > 0
+            && token_budget > 0
+            && backend_context_tokens > token_budget as usize
+        {
+            return Err(ConfigError(format!(
+                "BACKEND_CONTEXT_TOKENS ({backend_context_tokens}) must not exceed TOKEN_BUDGET ({token_budget}); a context cap above the token budget can never bind"
+            )));
+        }
+
+        let backend_parallel = match lookup("BACKEND_PARALLEL") {
+            None => None,
+            Some(raw) => {
+                let parallel = raw.trim().parse::<usize>().map_err(|error| {
+                    ConfigError(format!("invalid BACKEND_PARALLEL value {raw:?}: {error}"))
+                })?;
+                if parallel == 0 {
+                    return Err(ConfigError("BACKEND_PARALLEL must be at least 1".into()));
+                }
+                if parallel > MAX_CAPACITY {
+                    return Err(ConfigError(format!(
+                        "BACKEND_PARALLEL must be at most {MAX_CAPACITY}"
+                    )));
+                }
+                if max_concurrent > parallel {
+                    return Err(ConfigError(format!(
+                        "MAX_CONCURRENT ({max_concurrent}) must not exceed BACKEND_PARALLEL ({parallel}); otherwise the backend queues internally and header timeouts measure backend queueing"
+                    )));
+                }
+                Some(parallel)
+            }
+        };
+
+        let allow_approx_tokenizer =
+            lookup("ALLOW_APPROX_TOKENIZER").is_some_and(|value| value.trim() == "1");
+
         let default_max_output_tokens: usize =
             parse_number(&lookup, "DEFAULT_MAX_OUTPUT_TOKENS", DEFAULT_OUTPUT_TOKENS)?;
         if default_max_output_tokens == 0 {
@@ -150,7 +215,18 @@ impl Config {
             .map(|raw| raw.trim().to_string())
             .filter(|path| !path.is_empty());
 
-        Ok(Self {
+        let nonstream_timeout = parse_timeout(
+            &lookup,
+            "NONSTREAM_TIMEOUT_MS",
+            DEFAULT_NONSTREAM_TIMEOUT_MS,
+        )?;
+        let max_response_bytes: usize =
+            parse_number(&lookup, "MAX_RESPONSE_BYTES", DEFAULT_MAX_RESPONSE_BYTES)?;
+        if max_response_bytes == 0 {
+            return Err(ConfigError("MAX_RESPONSE_BYTES must be at least 1".into()));
+        }
+
+        let config = Self {
             max_concurrent,
             max_queue,
             backend_url,
@@ -160,16 +236,39 @@ impl Config {
             queue_wait_timeout,
             scheduler_aging,
             token_budget,
+            backend_context_tokens,
+            backend_parallel,
+            allow_approx_tokenizer,
             default_max_output_tokens,
             max_output_tokens,
             max_body_bytes,
+            nonstream_timeout,
+            max_response_bytes,
             tokenizer_path,
             per_message_overhead,
-        })
+        };
+        config.validate_tokenizer_policy()?;
+        Ok(config)
     }
 
     pub fn chat_completions_url(&self) -> String {
         format!("{}/v1/chat/completions", self.backend_url)
+    }
+
+    /// Returns a clear startup error when token limits are active without an
+    /// exact tokenizer and the approximate counter was not explicitly allowed.
+    ///
+    /// WHY: ApproxCounter (characters / 4) under-counts non-English text
+    /// (Persian by more than half) and code, so using it for admission limits
+    /// can admit requests that exceed the real backend context.
+    pub(crate) fn validate_tokenizer_policy(&self) -> Result<(), ConfigError> {
+        let limits_active = self.token_budget > 0 || self.backend_context_tokens > 0;
+        if limits_active && self.tokenizer_path.is_none() && !self.allow_approx_tokenizer {
+            return Err(ConfigError(
+                "TOKENIZER_PATH is required when TOKEN_BUDGET > 0 or BACKEND_CONTEXT_TOKENS > 0; set TOKENIZER_PATH or ALLOW_APPROX_TOKENIZER=1 to opt into the approximate counter (which under-counts non-English text and code)".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -259,9 +358,24 @@ mod tests {
             Duration::from_millis(DEFAULT_SCHEDULER_AGING_MS)
         );
         assert_eq!(config.token_budget, DEFAULT_TOKEN_BUDGET);
+        assert_eq!(
+            config.backend_context_tokens,
+            DEFAULT_BACKEND_CONTEXT_TOKENS
+        );
+        assert_eq!(config.backend_parallel, None);
+        assert!(!config.allow_approx_tokenizer);
         assert_eq!(config.default_max_output_tokens, DEFAULT_OUTPUT_TOKENS);
+        assert_eq!(DEFAULT_OUTPUT_TOKENS, 1024);
         assert_eq!(config.max_output_tokens, DEFAULT_MAX_OUTPUT_TOKENS);
+        assert_eq!(DEFAULT_MAX_OUTPUT_TOKENS, 2048);
         assert_eq!(config.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(
+            config.nonstream_timeout,
+            Duration::from_millis(DEFAULT_NONSTREAM_TIMEOUT_MS)
+        );
+        assert_eq!(config.nonstream_timeout, Duration::from_secs(180));
+        assert_eq!(config.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
+        assert_eq!(config.max_response_bytes, 8 * 1024 * 1024);
         assert_eq!(config.tokenizer_path, None);
         assert_eq!(config.per_message_overhead, DEFAULT_PER_MESSAGE_OVERHEAD);
     }
@@ -278,9 +392,14 @@ mod tests {
             ("QUEUE_WAIT_TIMEOUT_MS", "75"),
             ("SCHEDULER_AGING_MS", "0"),
             ("TOKEN_BUDGET", "1000"),
+            ("BACKEND_CONTEXT_TOKENS", "900"),
+            ("BACKEND_PARALLEL", "2"),
+            ("ALLOW_APPROX_TOKENIZER", "1"),
             ("DEFAULT_MAX_OUTPUT_TOKENS", "128"),
             ("MAX_OUTPUT_TOKENS", "512"),
             ("MAX_BODY_BYTES", "2048"),
+            ("NONSTREAM_TIMEOUT_MS", "1234"),
+            ("MAX_RESPONSE_BYTES", "4096"),
             ("TOKENIZER_PATH", "  C:\\models\\tokenizer.json  "),
             ("PER_MESSAGE_OVERHEAD", "0"),
         ])
@@ -299,9 +418,14 @@ mod tests {
         assert_eq!(config.queue_wait_timeout, Duration::from_millis(75));
         assert_eq!(config.scheduler_aging, Duration::ZERO);
         assert_eq!(config.token_budget, 1000);
+        assert_eq!(config.backend_context_tokens, 900);
+        assert_eq!(config.backend_parallel, Some(2));
+        assert!(config.allow_approx_tokenizer);
         assert_eq!(config.default_max_output_tokens, 128);
         assert_eq!(config.max_output_tokens, 512);
         assert_eq!(config.max_body_bytes, 2048);
+        assert_eq!(config.nonstream_timeout, Duration::from_millis(1234));
+        assert_eq!(config.max_response_bytes, 4096);
         assert_eq!(
             config.tokenizer_path.as_deref(),
             Some("C:\\models\\tokenizer.json")
@@ -353,5 +477,93 @@ mod tests {
         assert!(config_from(&[("MAX_BODY_BYTES", "many")]).is_err());
         assert!(config_from(&[("PER_MESSAGE_OVERHEAD", "many")]).is_err());
         assert!(config_from(&[("PER_MESSAGE_OVERHEAD", "-1")]).is_err());
+        assert!(config_from(&[("BACKEND_CONTEXT_TOKENS", "many")]).is_err());
+        assert!(config_from(&[("BACKEND_CONTEXT_TOKENS", "-1")]).is_err());
+        assert!(config_from(&[("BACKEND_PARALLEL", "0")]).is_err());
+        assert!(config_from(&[("BACKEND_PARALLEL", "many")]).is_err());
+        assert!(config_from(&[("NONSTREAM_TIMEOUT_MS", "0")]).is_err());
+        assert!(config_from(&[("NONSTREAM_TIMEOUT_MS", "never")]).is_err());
+        assert!(config_from(&[("MAX_RESPONSE_BYTES", "0")]).is_err());
+        assert!(config_from(&[("MAX_RESPONSE_BYTES", "many")]).is_err());
+    }
+
+    #[test]
+    fn validates_context_cap_and_backend_parallel() {
+        // A context cap above the token budget can never bind and is rejected.
+        assert!(config_from(&[
+            ("TOKEN_BUDGET", "1000"),
+            ("BACKEND_CONTEXT_TOKENS", "1001"),
+            ("TOKENIZER_PATH", "tokenizer.json"),
+        ])
+        .is_err());
+        let equal = config_from(&[
+            ("TOKEN_BUDGET", "1000"),
+            ("BACKEND_CONTEXT_TOKENS", "1000"),
+            ("TOKENIZER_PATH", "tokenizer.json"),
+        ])
+        .expect("equal context cap and budget should be valid");
+        assert_eq!(equal.backend_context_tokens, 1000);
+
+        // A context cap with token limiting disabled is valid on its own.
+        let context_only = config_from(&[
+            ("TOKEN_BUDGET", "0"),
+            ("BACKEND_CONTEXT_TOKENS", "100"),
+            ("ALLOW_APPROX_TOKENIZER", "1"),
+        ])
+        .expect("context cap with zero token budget should be valid");
+        assert_eq!(context_only.backend_context_tokens, 100);
+        assert_eq!(context_only.token_budget, 0);
+
+        // BACKEND_PARALLEL may be larger than MAX_CONCURRENT, but not smaller.
+        assert!(config_from(&[("MAX_CONCURRENT", "4"), ("BACKEND_PARALLEL", "2"),]).is_err());
+        let equal_parallel = config_from(&[("MAX_CONCURRENT", "4"), ("BACKEND_PARALLEL", "4")])
+            .expect("equal parallel and concurrency should be valid");
+        assert_eq!(equal_parallel.backend_parallel, Some(4));
+        let larger_parallel = config_from(&[("MAX_CONCURRENT", "4"), ("BACKEND_PARALLEL", "8")])
+            .expect("backend parallelism above gateway concurrency should be valid");
+        assert_eq!(larger_parallel.backend_parallel, Some(8));
+    }
+
+    #[test]
+    fn tokenizer_policy_refuses_limits_without_tokenizer_unless_opted_in() {
+        let token_budget_error = config_from(&[("TOKEN_BUDGET", "1000")])
+            .expect_err("token budget without tokenizer must refuse to start");
+        let message = token_budget_error.to_string();
+        assert!(message.contains("TOKENIZER_PATH"), "{message}");
+        assert!(message.contains("ALLOW_APPROX_TOKENIZER"), "{message}");
+
+        assert!(config_from(&[("BACKEND_CONTEXT_TOKENS", "100")]).is_err());
+
+        let opted_in = config_from(&[
+            ("TOKEN_BUDGET", "1000"),
+            ("BACKEND_CONTEXT_TOKENS", "900"),
+            ("ALLOW_APPROX_TOKENIZER", "1"),
+        ])
+        .expect("explicit opt-in should start with the approximate counter");
+        assert!(opted_in.allow_approx_tokenizer);
+        assert_eq!(opted_in.tokenizer_path, None);
+
+        // Only the explicit value "1" opts in.
+        assert!(
+            config_from(&[("TOKEN_BUDGET", "1000"), ("ALLOW_APPROX_TOKENIZER", "true"),]).is_err()
+        );
+        assert!(config_from(&[
+            ("BACKEND_CONTEXT_TOKENS", "100"),
+            ("ALLOW_APPROX_TOKENIZER", "0"),
+        ])
+        .is_err());
+
+        // An exact tokenizer satisfies the policy without the opt-in.
+        let exact = config_from(&[
+            ("TOKEN_BUDGET", "1000"),
+            ("TOKENIZER_PATH", "tokenizer.json"),
+        ])
+        .expect("an exact tokenizer should satisfy the policy");
+        assert!(!exact.allow_approx_tokenizer);
+        assert_eq!(exact.tokenizer_path.as_deref(), Some("tokenizer.json"));
+
+        let metrics_only = config_from(&[("TOKEN_BUDGET", "0"), ("BACKEND_CONTEXT_TOKENS", "0")])
+            .expect("metrics-only counting must not require a tokenizer");
+        assert!(!metrics_only.allow_approx_tokenizer);
     }
 }
