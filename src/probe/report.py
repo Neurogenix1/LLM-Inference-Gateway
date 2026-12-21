@@ -469,6 +469,159 @@ def _report_context(environment: dict, data: dict) -> None:
     print()
 
 
+def _report_context_max_tokens(environment: dict, data: dict) -> None:
+    _heading(
+        environment,
+        "E5b",
+        "ctx-max-tokens",
+        f"repeat: {environment.get('repeat')}",
+    )
+    calibration = data.get("calibration", {})
+    context_info = data.get("context", {})
+    target = data.get("target") or {}
+    print(
+        "Calibration: approx "
+        f"{_int(calibration.get('approx_tokens'))} tokens "
+        f"({_int(calibration.get('sent_chars'))} chars) -> status "
+        f"{_int(calibration.get('status'))}, backend prompt_tokens "
+        f"{_int(calibration.get('backend_prompt_tokens'))}, completion_tokens "
+        f"{_int(calibration.get('completion_tokens'))}, finish_reason "
+        f"{_text(calibration.get('finish_reason'))}, ratio "
+        f"{_ratio(calibration.get('ratio'))}."
+    )
+    if calibration.get("error"):
+        print(f"Calibration error: {_error(calibration.get('error'))}")
+    print(
+        f"Context: {_int(context_info.get('value'))} "
+        f"(source: {_text(context_info.get('source'))})."
+    )
+    ps_info = context_info.get("ollama_ps") or {}
+    if ps_info.get("error"):
+        print(f"ollama ps note: {_error(ps_info.get('error'))}")
+    if target:
+        print(
+            f"1.25x context target: real "
+            f"{_num(target.get('target_real_tokens'), 1)} tokens, approx "
+            f"requested {_int(target.get('approx_tokens_requested'))}, actual "
+            f"approx {_int(target.get('approx_tokens'))}, sent chars "
+            f"{_int(target.get('sent_chars'))}, calibrated sent "
+            f"{_num(target.get('calibrated_sent_tokens'), 1)}."
+        )
+    print(
+        "Cut classification: ctx-1 = backend prompt_tokens == context - 1; "
+        "ctx-max_tokens = backend prompt_tokens == context - max_tokens; "
+        "not cut = backend prompt_tokens >= "
+        f"{_num(data.get('works_ratio_threshold'), 2)} x calibrated sent "
+        "tokens; error/unknown/other otherwise. temperature=0."
+    )
+    print()
+    runs = data.get("max_tokens_runs", [])
+    if not runs:
+        print("No calibrated target prompts were run.")
+        print()
+    else:
+        headers = [
+            "max_tokens",
+            "repeat",
+            "status",
+            "backend prompt_tok (truth)",
+            "completion_tokens",
+            "finish_reason",
+            "cut",
+            "ctx - prompt_tok",
+            "sent chars",
+            "approx tok",
+            "calibrated sent tok",
+            "elapsed ms",
+            "error",
+            "error body",
+        ]
+        rows = []
+        for run in runs:
+            for row in run.get("requests", []):
+                rows.append(
+                    [
+                        _int(row.get("max_tokens")),
+                        _int(row.get("repeat")),
+                        _int(row.get("status")),
+                        _int(row.get("backend_prompt_tokens")),
+                        _int(row.get("completion_tokens")),
+                        _text(row.get("finish_reason")),
+                        _text(row.get("prompt_cut")),
+                        _int(row.get("context_minus_prompt_tokens")),
+                        _int(row.get("sent_chars")),
+                        _int(row.get("approx_tokens")),
+                        _num(row.get("calibrated_sent_tokens"), 1),
+                        _ms(row.get("elapsed_ms")),
+                        _error(row.get("error")),
+                        _text(row.get("error_body"), 110),
+                    ]
+                )
+        _table(headers, rows)
+    baseline = data.get("baseline")
+    if not baseline:
+        print("No baseline request was run.")
+        print()
+    else:
+        print(
+            "Baseline: target real "
+            f"{_num(baseline.get('target_real_tokens'), 1)} tokens, max_tokens="
+            f"{_int(baseline.get('max_tokens'))}, approx requested "
+            f"{_int(baseline.get('approx_tokens_requested'))}, actual approx "
+            f"{_int(baseline.get('approx_tokens'))}, sent chars "
+            f"{_int(baseline.get('sent_chars'))}, calibrated sent "
+            f"{_num(baseline.get('calibrated_sent_tokens'), 1)}."
+        )
+        headers = [
+            "target real tok",
+            "max_tokens",
+            "repeat",
+            "status",
+            "backend prompt_tok (truth)",
+            "completion_tokens",
+            "finish_reason",
+            "cut",
+            "ctx - prompt_tok",
+            "sent chars",
+            "approx tok",
+            "calibrated sent tok",
+            "elapsed ms",
+            "error",
+            "error body",
+        ]
+        rows = []
+        for row in baseline.get("requests", []):
+            rows.append(
+                [
+                    _num(baseline.get("target_real_tokens"), 1),
+                    _int(row.get("max_tokens")),
+                    _int(row.get("repeat")),
+                    _int(row.get("status")),
+                    _int(row.get("backend_prompt_tokens")),
+                    _int(row.get("completion_tokens")),
+                    _text(row.get("finish_reason")),
+                    _text(row.get("prompt_cut")),
+                    _int(row.get("context_minus_prompt_tokens")),
+                    _int(row.get("sent_chars")),
+                    _int(row.get("approx_tokens")),
+                    _num(row.get("calibrated_sent_tokens"), 1),
+                    _ms(row.get("elapsed_ms")),
+                    _error(row.get("error")),
+                    _text(row.get("error_body"), 110),
+                ]
+            )
+        _table(headers, rows)
+    print(
+        "Notes: calibration ratio = backend usage.prompt_tokens / approx tokens "
+        "for the ~1000-token prompt. Target approx tokens = round(target real "
+        "tokens / calibration ratio); calibrated sent tokens = approx tokens x "
+        "calibration ratio. Backend usage.prompt_tokens is the truth; "
+        "completion_tokens and finish_reason come from the backend response. "
+        "Raw numbers are in the JSON."
+    )
+    print()
+
+
 def _report_compat(environment: dict, data: dict) -> None:
     _heading(
         environment,
@@ -588,6 +741,8 @@ def print_report(command: str, environment: dict, data: dict) -> None:
         _report_length(environment, data)
     elif command == "ctx":
         _report_context(environment, data)
+    elif command == "ctxb":
+        _report_context_max_tokens(environment, data)
     elif command == "compat":
         _report_compat(environment, data)
     elif command == "maxtokens":

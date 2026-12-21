@@ -1,4 +1,4 @@
-# Ollama probe (Stage 4a.2 research tooling)
+# Ollama probe (Stage 4a.3 research tooling)
 
 A small standalone CLI that measures a real Ollama server through its
 OpenAI-compatible `POST /v1/chat/completions` endpoint. It is **not** part of the
@@ -52,6 +52,8 @@ uv run probe stream --model $model --base-url http://127.0.0.1:11434 --repeat 3 
   `concurrency`, `length`, `compat`) with default 1024 so thinking models can
   finish. `maxtokens` also accepts `--max-tokens` but defaults to 20 to keep
   E7's small-cap test. `usage` and `ctx` keep a fixed `max_tokens` of 1.
+  `ctxb` accepts a comma-separated `--max-tokens` list (default 1024,2048) for
+  the oversized prompt, plus `--baseline-tokens` and `--baseline-max-tokens`.
 - A failed request is recorded with its status and error and does not abort the
   remaining repeats or experiments. Check the `error` column and the JSON file.
 
@@ -205,6 +207,25 @@ backend prompt tokens, backend/calibrated ratio, `finish_reason`,
 ollama ps
 uv run probe ctx --model $model --repeat 3 --out results/
 ollama ps
+```
+
+### E5b — `ctxb` (larger max_tokens on the 1.25x-context prompt)
+
+Uses the same calibration and `ollama ps` context read as E5, builds the same
+calibrated 1.25x-context prompt once, and sends it for each `--max-tokens`
+value (default `1024,2048`) with `--repeat` repeats. Each row reports backend
+`usage.prompt_tokens`, `completion_tokens`, `finish_reason`, the difference
+`context - prompt_tokens`, and a `cut` label: `ctx-1` when backend
+`prompt_tokens == context - 1`, `ctx-max_tokens` when it equals
+`context - max_tokens`, `not cut` when it is at least 0.90x the calibrated sent
+length, or `other`/`error`/`unknown`.
+
+It also sends one baseline request with a calibrated prompt targeting
+`--baseline-tokens` (default 6000) real tokens and `--baseline-max-tokens`
+(default 1024). All requests are non-streaming with `temperature=0`.
+
+```powershell
+uv run probe ctxb --model $model --repeat 3 --out results/
 ```
 
 ### E6 — `compat` (three compatibility probes)

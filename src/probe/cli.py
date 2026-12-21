@@ -13,6 +13,7 @@ from . import __version__
 from .experiments import (
     run_compat_suite,
     run_concurrency_suite,
+    run_context_max_tokens_suite,
     run_context_suite,
     run_length_suite,
     run_maxtokens_suite,
@@ -32,6 +33,9 @@ DEFAULT_LEVELS = "1,2,3,4"
 DEFAULT_SIZES = "100,500,1500,3000"
 DEFAULT_CALIBRATION_TOKENS = 1000
 DEFAULT_MAX_TOKENS = 1024
+DEFAULT_E5B_MAX_TOKENS = [1024, 2048]
+DEFAULT_E5B_BASELINE_TOKENS = 6000
+DEFAULT_E5B_BASELINE_MAX_TOKENS = 1024
 DEFAULT_E7_MAX_TOKENS = 20
 
 EXPERIMENT_IDS = {
@@ -40,6 +44,7 @@ EXPERIMENT_IDS = {
     "concurrency": "E3",
     "length": "E4",
     "ctx": "E5",
+    "ctxb": "E5b",
     "compat": "E6",
     "maxtokens": "E7",
 }
@@ -251,6 +256,65 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    ctxb = subparsers.add_parser(
+        "ctxb",
+        parents=[common],
+        help=(
+            "E5b: calibrated 1.25x-context prompt with larger max_tokens "
+            "plus a ~6000-token baseline"
+        ),
+    )
+    ctxb.add_argument(
+        "--calibration-tokens",
+        type=positive_int,
+        default=DEFAULT_CALIBRATION_TOKENS,
+        metavar="N",
+        help=(
+            "approximate tokens for the calibration prompt used to compute "
+            f"the backend/approx ratio (default: {DEFAULT_CALIBRATION_TOKENS})"
+        ),
+    )
+    ctxb.add_argument(
+        "--context-size",
+        type=positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "optional override for the context size normally read from "
+            "`ollama ps` (CONTEXT column)"
+        ),
+    )
+    ctxb.add_argument(
+        "--max-tokens",
+        type=positive_int_list,
+        default=DEFAULT_E5B_MAX_TOKENS,
+        metavar="N,N",
+        help=(
+            "comma-separated max_tokens values for the calibrated "
+            "1.25x-context prompt (default: 1024,2048)"
+        ),
+    )
+    ctxb.add_argument(
+        "--baseline-tokens",
+        type=positive_int,
+        default=DEFAULT_E5B_BASELINE_TOKENS,
+        metavar="N",
+        help=(
+            "target real tokens for the single baseline prompt "
+            f"(default: {DEFAULT_E5B_BASELINE_TOKENS})"
+        ),
+    )
+    ctxb.add_argument(
+        "--baseline-max-tokens",
+        type=positive_int,
+        default=DEFAULT_E5B_BASELINE_MAX_TOKENS,
+        metavar="N",
+        help=(
+            "max_tokens for the single baseline request "
+            f"(default: {DEFAULT_E5B_BASELINE_MAX_TOKENS})"
+        ),
+    )
+
     compat = subparsers.add_parser(
         "compat",
         parents=[common],
@@ -345,6 +409,12 @@ def build_environment(
         environment["calibration_tokens"] = args.calibration_tokens
         environment["context_size"] = args.context_size
         environment["max_tokens"] = 1
+    elif args.command == "ctxb":
+        environment["calibration_tokens"] = args.calibration_tokens
+        environment["context_size"] = args.context_size
+        environment["max_tokens"] = args.max_tokens
+        environment["baseline_tokens"] = args.baseline_tokens
+        environment["baseline_max_tokens"] = args.baseline_max_tokens
     elif args.command in ("compat", "maxtokens"):
         environment["max_tokens"] = args.max_tokens
     return environment
@@ -391,6 +461,18 @@ def run_experiment(args: argparse.Namespace, client, endpoint: str) -> dict:
             args.repeat,
             args.calibration_tokens,
             args.context_size,
+        )
+    if args.command == "ctxb":
+        return run_context_max_tokens_suite(
+            client,
+            endpoint,
+            args.model,
+            args.repeat,
+            args.calibration_tokens,
+            args.context_size,
+            tuple(args.max_tokens),
+            args.baseline_tokens,
+            args.baseline_max_tokens,
         )
     if args.command == "compat":
         return run_compat_suite(

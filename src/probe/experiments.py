@@ -1,4 +1,4 @@
-"""The seven probe experiments (E1-E7).
+"""The probe experiments (E1-E7 plus E5b).
 
 Each experiment is one function that returns plain JSON-serializable data.
 Request/transport failures are recorded per repeat and never abort the run.
@@ -44,6 +44,11 @@ E5_MULTIPLIERS = (1.25, 1.6)
 E5_TRUNCATION_MARGIN = 1.1
 E5_WORKS_RATIO = 0.9
 E5_MAX_TOKENS = 1
+
+E5B_MULTIPLIER = 1.25
+E5B_MAX_TOKENS = (1024, 2048)
+E5B_BASELINE_TOKENS = 6000
+E5B_BASELINE_MAX_TOKENS = 1024
 
 E7_MAX_TOKENS = 20
 
@@ -677,6 +682,62 @@ def read_ollama_ps(model: str, timeout_s: float = 15.0) -> dict:
     return result
 
 
+def _run_context_calibration(
+    client: httpx.Client,
+    url: str,
+    model: str,
+    calibration_tokens: int,
+) -> tuple[dict, float | None]:
+    """Send the ~1000-token calibration prompt and return its ratio."""
+    calibration_prompt = build_context_prompt(calibration_tokens)
+    calibration_approx = approx_token_count(calibration_prompt)
+    calibration_payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": calibration_prompt}],
+        "temperature": 0,
+        "stream": False,
+        "max_tokens": E5_MAX_TOKENS,
+    }
+    raw = post_chat(client, url, calibration_payload)
+    calibration_backend = usage_token(raw.get("usage"), "prompt_tokens")
+    calibration_ratio = (
+        calibration_backend / calibration_approx
+        if calibration_backend is not None and calibration_approx > 0
+        else None
+    )
+    calibration = {
+        "requested_approx_tokens": calibration_tokens,
+        "sent_chars": len(calibration_prompt),
+        "approx_tokens": calibration_approx,
+        "status": raw.get("status"),
+        "error": raw.get("error"),
+        "backend_prompt_tokens": calibration_backend,
+        "completion_tokens": usage_token(raw.get("usage"), "completion_tokens"),
+        "finish_reason": raw.get("finish_reason"),
+        "ratio": calibration_ratio,
+        "elapsed_ms": raw.get("elapsed_ms"),
+        "body_excerpt": raw.get("body_excerpt", ""),
+        "error_body": raw.get("body_excerpt", "") if raw.get("error") else "",
+        "max_tokens": E5_MAX_TOKENS,
+    }
+    return calibration, calibration_ratio
+
+
+def _context_info(model: str, context_size: int | None) -> dict:
+    if context_size is not None:
+        return {
+            "value": context_size,
+            "source": "cli override",
+            "ollama_ps": None,
+        }
+    ps_info = read_ollama_ps(model)
+    return {
+        "value": ps_info.get("context"),
+        "source": "ollama ps",
+        "ollama_ps": ps_info,
+    }
+
+
 def _classify_context(
     status: int | None,
     error: str | None,
@@ -723,51 +784,10 @@ def run_context_suite(
     from `ollama ps` and builds prompts whose calibrated real length is 1.25x
     and 1.6x that context (approx_tokens = target_real / ratio).
     """
-    calibration_prompt = build_context_prompt(calibration_tokens)
-    calibration_approx = approx_token_count(calibration_prompt)
-    calibration_payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": calibration_prompt}],
-        "temperature": 0,
-        "stream": False,
-        "max_tokens": E5_MAX_TOKENS,
-    }
-    raw = post_chat(client, url, calibration_payload)
-    calibration_backend = usage_token(raw.get("usage"), "prompt_tokens")
-    calibration_ratio = (
-        calibration_backend / calibration_approx
-        if calibration_backend is not None and calibration_approx > 0
-        else None
+    calibration, calibration_ratio = _run_context_calibration(
+        client, url, model, calibration_tokens
     )
-    calibration = {
-        "requested_approx_tokens": calibration_tokens,
-        "sent_chars": len(calibration_prompt),
-        "approx_tokens": calibration_approx,
-        "status": raw.get("status"),
-        "error": raw.get("error"),
-        "backend_prompt_tokens": calibration_backend,
-        "completion_tokens": usage_token(raw.get("usage"), "completion_tokens"),
-        "finish_reason": raw.get("finish_reason"),
-        "ratio": calibration_ratio,
-        "elapsed_ms": raw.get("elapsed_ms"),
-        "body_excerpt": raw.get("body_excerpt", ""),
-        "error_body": raw.get("body_excerpt", "") if raw.get("error") else "",
-        "max_tokens": E5_MAX_TOKENS,
-    }
-
-    if context_size is not None:
-        context_info = {
-            "value": context_size,
-            "source": "cli override",
-            "ollama_ps": None,
-        }
-    else:
-        ps_info = read_ollama_ps(model)
-        context_info = {
-            "value": ps_info.get("context"),
-            "source": "ollama ps",
-            "ollama_ps": ps_info,
-        }
+    context_info = _context_info(model, context_size)
 
     targets = []
     context_value = context_info.get("value")
@@ -858,6 +878,200 @@ def run_context_suite(
         "works_ratio_threshold": E5_WORKS_RATIO,
         "max_tokens": E5_MAX_TOKENS,
         "targets": targets,
+    }
+
+
+def _classify_prompt_cut(
+    status: int | None,
+    error: str | None,
+    backend_prompt_tokens: int | None,
+    context: int | None,
+    max_tokens: int,
+    calibrated_sent_tokens: float | None,
+) -> str:
+    if status is None or not (200 <= status < 300) or error:
+        return "error"
+    if backend_prompt_tokens is None or context is None:
+        return "unknown"
+    # WHY exact context comparisons: E5b asks whether the backend cut the
+    # oversized prompt to ctx-1 (the E5 max_tokens=1 result) or reserved room
+    # for the requested output budget by cutting to ctx-max_tokens.
+    if backend_prompt_tokens == context - 1:
+        return "ctx-1"
+    if backend_prompt_tokens == context - max_tokens:
+        return "ctx-max_tokens"
+    if (
+        calibrated_sent_tokens is not None
+        and calibrated_sent_tokens > 0
+        and backend_prompt_tokens >= E5_WORKS_RATIO * calibrated_sent_tokens
+    ):
+        return "not cut"
+    return "other"
+
+
+def _context_max_tokens_row(
+    raw: dict,
+    *,
+    max_tokens: int,
+    repeat: int,
+    prompt: str,
+    approx_tokens: int,
+    calibrated_sent_tokens: float,
+    context_value: int | None,
+) -> dict:
+    backend_tokens = usage_token(raw.get("usage"), "prompt_tokens")
+    return {
+        "max_tokens": max_tokens,
+        "repeat": repeat,
+        "status": raw.get("status"),
+        "error": raw.get("error"),
+        "prompt_cut": _classify_prompt_cut(
+            raw.get("status"),
+            raw.get("error"),
+            backend_tokens,
+            context_value,
+            max_tokens,
+            calibrated_sent_tokens,
+        ),
+        "backend_prompt_tokens": backend_tokens,
+        "completion_tokens": usage_token(raw.get("usage"), "completion_tokens"),
+        "total_tokens": usage_token(raw.get("usage"), "total_tokens"),
+        "finish_reason": raw.get("finish_reason"),
+        "context_minus_prompt_tokens": (
+            context_value - backend_tokens
+            if context_value is not None and backend_tokens is not None
+            else None
+        ),
+        "sent_chars": len(prompt),
+        "approx_tokens": approx_tokens,
+        "calibrated_sent_tokens": calibrated_sent_tokens,
+        "content_chars": raw.get("content_chars"),
+        "reasoning_chars": raw.get("reasoning_chars"),
+        "t_sent": raw.get("t_sent"),
+        "t_response": raw.get("t_response"),
+        "elapsed_ms": raw.get("elapsed_ms"),
+        "body_excerpt": raw.get("body_excerpt", ""),
+        "error_body": raw.get("body_excerpt", "") if raw.get("error") else "",
+    }
+
+
+def run_context_max_tokens_suite(
+    client: httpx.Client,
+    url: str,
+    model: str,
+    repeat: int,
+    calibration_tokens: int = E5_CALIBRATION_TOKENS,
+    context_size: int | None = None,
+    max_tokens_values: tuple[int, ...] = E5B_MAX_TOKENS,
+    baseline_tokens: int = E5B_BASELINE_TOKENS,
+    baseline_max_tokens: int = E5B_BASELINE_MAX_TOKENS,
+) -> dict:
+    """E5b: 1.25x-context prompt with larger max_tokens, plus a baseline.
+
+    The same calibrated 1.25x-context prompt is sent for every value in
+    max_tokens_values. The baseline is one request with a calibrated prompt of
+    about baseline_tokens real tokens and max_tokens=baseline_max_tokens.
+    """
+    calibration, calibration_ratio = _run_context_calibration(
+        client, url, model, calibration_tokens
+    )
+    context_info = _context_info(model, context_size)
+    context_value = context_info.get("value")
+
+    target = None
+    max_tokens_runs = []
+    baseline = None
+    if (
+        calibration_ratio is not None
+        and calibration_ratio > 0
+        and isinstance(context_value, int)
+        and context_value > 0
+    ):
+        target_real_tokens = context_value * E5B_MULTIPLIER
+        approx_target = max(1, round(target_real_tokens / calibration_ratio))
+        prompt = build_context_prompt(approx_target)
+        approx_tokens = approx_token_count(prompt)
+        calibrated_sent_tokens = approx_tokens * calibration_ratio
+        target = {
+            "multiplier": E5B_MULTIPLIER,
+            "target_real_tokens": target_real_tokens,
+            "approx_tokens_requested": approx_target,
+            "sent_chars": len(prompt),
+            "approx_tokens": approx_tokens,
+            "calibrated_sent_tokens": calibrated_sent_tokens,
+        }
+        for max_tokens in max_tokens_values:
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+                "stream": False,
+                "max_tokens": max_tokens,
+            }
+            requests = []
+            for index in range(1, repeat + 1):
+                raw = post_chat(client, url, payload)
+                requests.append(
+                    _context_max_tokens_row(
+                        raw,
+                        max_tokens=max_tokens,
+                        repeat=index,
+                        prompt=prompt,
+                        approx_tokens=approx_tokens,
+                        calibrated_sent_tokens=calibrated_sent_tokens,
+                        context_value=context_value,
+                    )
+                )
+            max_tokens_runs.append(
+                {"max_tokens": max_tokens, "requests": requests}
+            )
+
+        baseline_approx_target = max(
+            1, round(baseline_tokens / calibration_ratio)
+        )
+        baseline_prompt = build_context_prompt(baseline_approx_target)
+        baseline_approx_tokens = approx_token_count(baseline_prompt)
+        baseline_calibrated_sent_tokens = (
+            baseline_approx_tokens * calibration_ratio
+        )
+        baseline_payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": baseline_prompt}],
+            "temperature": 0,
+            "stream": False,
+            "max_tokens": baseline_max_tokens,
+        }
+        baseline_raw = post_chat(client, url, baseline_payload)
+        baseline = {
+            "target_real_tokens": baseline_tokens,
+            "max_tokens": baseline_max_tokens,
+            "approx_tokens_requested": baseline_approx_target,
+            "sent_chars": len(baseline_prompt),
+            "approx_tokens": baseline_approx_tokens,
+            "calibrated_sent_tokens": baseline_calibrated_sent_tokens,
+            "requests": [
+                _context_max_tokens_row(
+                    baseline_raw,
+                    max_tokens=baseline_max_tokens,
+                    repeat=1,
+                    prompt=baseline_prompt,
+                    approx_tokens=baseline_approx_tokens,
+                    calibrated_sent_tokens=baseline_calibrated_sent_tokens,
+                    context_value=context_value,
+                )
+            ],
+        }
+    return {
+        "calibration": calibration,
+        "context": context_info,
+        "multiplier": E5B_MULTIPLIER,
+        "target": target,
+        "max_tokens_values": list(max_tokens_values),
+        "max_tokens_runs": max_tokens_runs,
+        "baseline_target_tokens": baseline_tokens,
+        "baseline_max_tokens": baseline_max_tokens,
+        "baseline": baseline,
+        "works_ratio_threshold": E5_WORKS_RATIO,
     }
 
 
