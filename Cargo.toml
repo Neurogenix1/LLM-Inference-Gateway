@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["gateway", "mock-backend"]
+members = ["gateway", "mock-backend", "loadgen"]
 
 [workspace.package]
 version = "0.1.0"

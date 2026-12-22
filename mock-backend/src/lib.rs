@@ -1,4 +1,5 @@
 pub mod config;
+mod sim;
 pub mod stats;
 mod stream;
 
@@ -12,7 +13,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -20,6 +21,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 pub use config::Config;
+use sim::{SimReject, Simulator};
 use stats::{Stats, StatsSnapshot};
 
 #[derive(Clone)]
@@ -27,6 +29,7 @@ struct MockState {
     stats: Arc<Stats>,
     config: Arc<Config>,
     next_id: Arc<AtomicU64>,
+    sim: Option<Arc<Simulator>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,10 +72,17 @@ struct ChatCompletionRequest {
 }
 
 pub fn router(config: Config) -> Router {
+    let stats = Arc::new(Stats::new());
+    let sim = if config.sim_enabled() {
+        Some(Arc::new(Simulator::new(&config, Arc::clone(&stats))))
+    } else {
+        None
+    };
     let state = MockState {
-        stats: Arc::new(Stats::new()),
+        stats,
         config: Arc::new(config),
         next_id: Arc::new(AtomicU64::new(0)),
+        sim,
     };
 
     Router::new()
@@ -85,6 +95,10 @@ async fn chat_completions(
     State(state): State<MockState>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Response {
+    if let Some(simulator) = state.sim.clone() {
+        return sim_chat_completions(state, simulator, request).await;
+    }
+
     // Enter the concurrency count before building the response, then move the
     // guard into the stream. The count is released only when the stream ends
     // or the body is dropped because the caller disconnected.
@@ -223,6 +237,150 @@ async fn chat_completions(
     response
 }
 
+async fn sim_chat_completions(
+    state: MockState,
+    simulator: Arc<Simulator>,
+    request: ChatCompletionRequest,
+) -> Response {
+    let ChatCompletionRequest {
+        model,
+        messages,
+        token_delay_ms: _,
+        token_count,
+        max_tokens,
+        header_delay_ms,
+        stall_after_tokens,
+        status_code,
+        stream,
+    } = request;
+
+    let token_count = token_count
+        .or(max_tokens)
+        .unwrap_or(state.config.default_token_count);
+    let model = model.unwrap_or_else(|| "mock-model".to_string());
+    let prompt_tokens: u64 = messages
+        .iter()
+        .flatten()
+        .filter_map(|message| message.content.as_deref())
+        .map(|content| content.split_whitespace().count() as u64)
+        .sum();
+
+    // Wait in the simulator's FIFO queue for a running slot, then reserve
+    // prompt KV. A prompt that cannot fit returns 500 before any response body
+    // is started; the guard is dropped immediately on that path.
+    let guard = match simulator.acquire(prompt_tokens).await {
+        Ok(guard) => guard,
+        Err(SimReject::KvPoolExhausted) => return kv_pool_exhausted_response(),
+        Err(SimReject::Unavailable) => return simulator_unavailable_response(),
+    };
+
+    let header_delay = Duration::from_millis(header_delay_ms.unwrap_or(0));
+    if !header_delay.is_zero() {
+        tokio::time::sleep(header_delay).await;
+    }
+
+    let id_number = state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let id = format!("chatcmpl-mock-{id_number}");
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+
+    let status = status_code
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::OK);
+
+    if !stream.unwrap_or(false) {
+        let content: String = (0..token_count)
+            .map(|token_index| format!("tok{token_index} "))
+            .collect();
+        let payload = json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": content
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": token_count as u64
+            }
+        });
+        let bytes = match serde_json::to_vec(&payload) {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(error) => {
+                tracing::error!(%error, "failed to serialize mock completion JSON");
+                let mut response =
+                    Response::new(Body::from("mock backend failed to serialize response"));
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                return response;
+            }
+        };
+        let body = stream::sim_non_stream_body(stream::SimNonStreamSpec {
+            token_count,
+            prompt_tokens,
+            stall_after_tokens,
+            simulator,
+            guard,
+            body: bytes,
+        });
+        let mut response = Response::new(Body::from_stream(body));
+        *response.status_mut() = status;
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return response;
+    }
+
+    let body_stream = stream::sim_completion_stream(stream::SimCompletionSpec {
+        id,
+        model,
+        created,
+        token_count,
+        prompt_tokens,
+        stall_after_tokens,
+        simulator,
+        guard,
+    });
+    let mut response = Response::new(Body::from_stream(body_stream));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+fn kv_pool_exhausted_response() -> Response {
+    let body = json!({
+        "error": {
+            "message": "The shared KV pool cannot fit this request's prompt tokens; the simulator does not preempt running requests.",
+            "type": "server_error",
+            "code": "kv_pool_exhausted"
+        }
+    });
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+}
+
+fn simulator_unavailable_response() -> Response {
+    let body = json!({
+        "error": {
+            "message": "The simulator queue is unavailable.",
+            "type": "server_error",
+            "code": "simulator_unavailable"
+        }
+    });
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+}
+
 async fn get_stats(State(state): State<MockState>) -> Json<StatsSnapshot> {
     Json(state.stats.snapshot())
 }
@@ -236,6 +394,11 @@ pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Sen
         %local_addr,
         default_token_delay_ms = config.default_token_delay_ms,
         default_token_count = config.default_token_count,
+        sim_enabled = config.sim_enabled(),
+        sim_parallel = config.sim_parallel,
+        sim_decode_tps = ?config.sim_decode_tps,
+        sim_prefill_tps = config.sim_prefill_tps,
+        kv_pool_tokens = config.kv_pool_tokens,
         "mock-backend listening"
     );
 

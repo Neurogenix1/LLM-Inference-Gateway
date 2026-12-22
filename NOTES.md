@@ -1,9 +1,9 @@
-# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 + Stage 4b — LLM Inference Gateway notes
+# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 + Stage 4b + Stage 5a — LLM Inference Gateway notes
 
 ## Structure
 
 ```
-Cargo.toml                      virtual workspace
+Cargo.toml                      virtual workspace (gateway, mock-backend, loadgen)
 gateway/
   src/config.rs                 env parsing and validation, tokenizer policy
   src/tokens.rs                 TokenCounter, ApproxCounter, HfTokenCounter
@@ -25,16 +25,40 @@ gateway/
   src/main.rs                   gateway binary
   tests/acceptance.rs           integration tests against the real routers
 mock-backend/
-  src/config.rs                 env defaults and validation
-  src/stats.rs                  current / max-observed concurrency tracking
-  src/stream.rs                 SSE completion stream, usage chunk, stall fault injection
+  src/config.rs                 env defaults and validation (sim_* and KV_POOL_TOKENS)
+  src/stats.rs                  current / max-observed concurrency tracking plus
+                                shared KV pool accounting (kv_used, kv_peak,
+                                kv_failures) and RAII leases
+  src/sim.rs                    calibrated simulator: FIFO slot semaphore, prompt
+                                prefill delay, active-stream decode rate table,
+                                shared KV growth, no-preemption rejection
+  src/stream.rs                 SSE completion stream, usage chunk, stall fault
+                                injection, calibrated streaming/non-streaming bodies
   src/lib.rs                    router, handlers, streaming and non-streaming JSON
                                 completions, header delay, status_code fault, prompt
-                                word count, serve()
+                                word count, kv_pool_exhausted response, serve()
   src/main.rs                   mock-backend binary
+loadgen/
+  src/cli.rs                    flag parsing, output path resolution, usage text
+  src/workload.rs               seeded SplitMix64 PRNG, Poisson arrival schedule,
+                                small/large prompt construction, unique tags
+  src/runner.rs                 per-request HTTP/SSE execution, timeouts, outcomes,
+                                usage/TTFT extraction, error codes
+  src/summary.rs                nearest-rank percentiles, outcome/error/goodput
+                                summary, raw JSON + markdown writers
+  src/main.rs                   loadgen binary (open-loop arrivals, task join)
+bench/
+  run-sim.ps1                   Stage 5a benchmark runner: four modes, calibration,
+                                rate ladder, fresh mock/gateway per run, artifacts
+  summarize-sim.ps1             builds bench/results/SUMMARY-sim.md from raw runs
+  results/SUMMARY-sim.md        committed Stage 5a simulator benchmark summary
+  results/raw/                  raw benchmark artifacts (git-ignored)
 docs/
   real-backend-findings.md      measurements from one real-backend machine and the
                                 recommended profile derived from them
+tools/probe/
+  results/SUMMARY-config-C.md   committed Config C (qwen3:4b, ctx 2048, np 4)
+                                probe summary used to calibrate the simulator
 ```
 
 ## Running
@@ -42,7 +66,11 @@ docs/
 ```powershell
 cargo run -p mock-backend
 cargo run -p gateway
+cargo run -p loadgen -- --url http://127.0.0.1:9000/v1/chat/completions `
+  --rate 1 --duration 10 --seed 1 --out run1
 cargo test --workspace
+powershell -ExecutionPolicy Bypass -File bench/run-sim.ps1
+powershell -ExecutionPolicy Bypass -File bench/summarize-sim.ps1
 ```
 
 Gateway env vars (defaults): `MAX_CONCURRENT=4`, `MAX_QUEUE=16`,
@@ -94,9 +122,11 @@ Validation at startup:
   (defense in depth for directly constructed `Config` values).
 
 Mock-backend env vars (defaults): `PORT=9000`, `TOKEN_DELAY_MS=50`,
-`TOKEN_COUNT=5`. A request can override them with JSON fields `token_delay_ms`
-and `token_count`; `max_tokens` is accepted as a fallback for `token_count`.
-Fault-injection fields:
+`TOKEN_COUNT=5`, `SIM_PARALLEL=0`, `SIM_DECODE_TPS=76.6,58.9,39.48,38.44`,
+`SIM_PREFILL_TPS=1500`, `KV_POOL_TOKENS=0`. A request can override
+`token_delay_ms`/`token_count` (or `max_tokens`) in the original fixed-delay
+mode; calibrated simulation mode is described under Stage 5a below and is off
+by default. Fault-injection fields:
 
 - `stream` — absent, null, false, or any value other than JSON `true` selects
   a single non-streaming JSON completion instead of SSE. The mock's typed
@@ -137,7 +167,9 @@ Endpoints:
   {"status":"unavailable","reason":"scheduler_stopped"}` once the actor has
   stopped or panicked.
 - `GET /metrics` — JSON snapshot with the fields listed under Metrics below.
-- Mock `GET /stats` — `{"current":0,"max_observed":0}` (high-water mark since start).
+- Mock `GET /stats` — `{"current":0,"max_observed":0,"kv_used":0,"kv_peak":0,"kv_failures":0}`
+  (`current`/`max_observed` are live and high-water active requests; the KV
+  fields are described under Stage 5a).
 
 ## Recommended profile (measured single-backend setup)
 
@@ -461,6 +493,140 @@ longer requests. An exact tokenizer keeps admission counts trustworthy;
   KV cache, a token budget does not bind beyond slots/context cap: the backend
   reserves KV per slot, so capacity is limited by the slot count and the
   per-request context cap rather than by sharing a token pool across slots.
+
+## Stage 5a — calibrated simulator, loadgen, benchmark
+
+- **Calibration source:** `tools/probe/results/SUMMARY-config-C.md` (`qwen3:4b`,
+  Config C `OLLAMA_CONTEXT_LENGTH=2048`, `OLLAMA_NUM_PARALLEL=4`, E3
+  concurrency run). Observed mean per-stream decode rates were 79.58 tok/s at
+  1 active stream, 62.03 at 2, 39.48 at 3, and 38.44 at 4. Mock defaults are
+  `SIM_DECODE_TPS=76.6,58.9,39.48,38.44` and `SIM_PREFILL_TPS=1500`; the probe
+  did not separately measure prefill throughput, so 1500 tok/s is an assumed,
+  configurable default.
+- **Enablement:** the simulator is active only when `SIM_PARALLEL > 0`. The
+  default `0` keeps the original fixed-delay mock path unchanged.
+- **Slots and queue:** `SIM_PARALLEL` bounds concurrently running simulated
+  streams. Excess requests wait in the simulator's internal FIFO queue (Tokio
+  fair semaphore `acquire_owned`); a cancelled waiter is removed when its
+  acquire future is dropped. There is no preemption: an admitted request holds
+  its slot and KV until completion, error, or client cancellation.
+- **Timing:** a slot is acquired before prompt KV is reserved. Before the first
+  generated token the stream sleeps `prompt_tokens / SIM_PREFILL_TPS`; each
+  subsequent token sleeps `1 / SIM_DECODE_TPS[active_streams - 1]`. Active
+  counts beyond the configured list hold the last list value (documented
+  assumption; with the default four-entry list and `SIM_PARALLEL=4` this only
+  matters if the list is configured shorter than the parallelism).
+  `SIM_DECODE_TPS` must be a non-empty comma list of positive finite numbers;
+  `SIM_PREFILL_TPS` must be positive and finite.
+- **Shared KV pool:** `KV_POOL_TOKENS` defaults to `0` (unbounded; usage and
+  peak are still tracked). A running request holds its prompt tokens at start
+  plus one token per generated token; the lease is freed on normal completion,
+  mid-stream error, or client cancel/disconnect. Prompt KV is checked after
+  slot acquisition; if the prompt does not fit, the mock returns HTTP 500 JSON
+  `{"error":{"code":"kv_pool_exhausted",...}}` and immediately returns the
+  slot. If KV growth fails while streaming, the body stream yields an error and
+  drops the guard, aborting the response without finish/usage/`[DONE]` and
+  freeing the slot, active count, and all held KV. **No preemption:** real
+  vLLM-style servers preempt running requests when KV is exhausted; this
+  simulator deliberately fails instead (prompt-start 500 or mid-stream abort)
+  and never preempts. Non-streaming sim requests use the same accounting and
+  timing, with growth failures surfaced as a body stream error.
+- **Prompt tokens:** still the number of whitespace-separated words across
+  message contents. Fault-injection fields `header_delay_ms`, `status_code`,
+  and `stall_after_tokens` continue to apply in sim mode (header delay after
+  acquire; a stall keeps the guard until disconnect).
+- **Mock `/stats`:** adds `kv_used` (currently held KV tokens), `kv_peak`
+  (high-water mark), and `kv_failures` (prompt-start plus mid-stream growth
+  failures). Deterministic unit tests in `mock-backend/src/stats.rs` cover
+  start reservation, growth, peak, rejection without changing usage, release,
+  reuse, cancellation freeing prompt plus generated tokens, and unbounded
+  tracking.
+- **loadgen:** workspace member `loadgen` using only existing workspace crates.
+  CLI: required `--url`, `--rate`, `--duration`, `--seed`, `--out`; optional
+  `--mix` (default `small=0.8,large=0.2`; accepts `small=<f>,large=<f>` in any
+  order or a shorthand small fraction), `--timeout` (default 120 s), `--model`
+  (default `mock-model`), `--help`. `--out` accepts `.json`/`.md` or a prefix
+  and writes both a raw JSON file and a markdown summary.
+- **Open-loop workload:** the full Poisson schedule is generated up front from
+  the seed with a custom SplitMix64 PRNG (exponential interarrival
+  `-ln(1-u)/rate`, arrivals while `t < duration`; one extra draw per arrival
+  selects the class). The main task sleeps to each planned arrival and spawns
+  a request task; it never waits for responses before scheduling/sending the
+  next request. The same seed/rate/duration/mix produces the same offered
+  schedule (class, tag, planned time) in every mode. Every prompt begins with
+  a unique sequential three-letter base26 tag (`aaa`, `aab`, ...; 17,576 tags
+  per run) and is built from three-letter filler words each followed by one
+  space: small = 200 words, `max_tokens=150`; large = 2500 words,
+  `max_tokens=800`. Four characters per word makes `chars/4` equal the mock's
+  whitespace-separated word count. Requests send `stream: true` and
+  `stream_options.include_usage: true`.
+- **Per-request outcome/record:** records contain seq, class, unique token,
+  planned/send time, status, error code, outcome, TTFT, total time, usage
+  prompt/completion tokens, and error message. `success` requires HTTP 2xx, a
+  normal `[DONE]`, and a usage chunk (the stream is read to EOF after `[DONE]`
+  so the gateway sees a clean completion); `explicit_reject` is HTTP
+  413/429/503; `failure` is any other non-2xx, stream abort/error, incomplete
+  stream, malformed SSE, missing usage, client timeout, or connection/request
+  error. `error_code` is the response JSON `error.code` when present,
+  otherwise `http_<status>` or a client-side code (`client_timeout`,
+  `stream_abort`, `incomplete_stream`, `usage_missing`, `sse_parse_error`,
+  `connect_error`, `request_error`, `task_failed`, ...). TTFT is send to the
+  first non-empty content/reasoning delta; total time is send to response
+  stream EOF; a per-request client timeout wraps the whole request (120 s in
+  the benchmark). Error bodies are read up to 64 KiB; an SSE line over 1 MiB
+  is a failure.
+- **Summary metrics:** per class (small/large) and overall: success, explicit
+  reject, and failure counts/rates; error codes with counts/rates; total and
+  TTFT p50/p95/p99 over successful requests using nearest-rank percentiles;
+  successful completion tokens; and goodput = successful completion tokens /
+  `wall_s`. `wall_s` is loadgen run start to last request completion
+  (`max(send_ms + total_ms)`); per-class goodput uses that same overall wall
+  window. The markdown summary includes all of these.
+- **Benchmark runner (`bench/run-sim.ps1`):** modes: `direct` (loadgen → mock,
+  no gateway), `slots-only` (gateway `TOKEN_BUDGET=0`,
+  `SCHEDULER_AGING_MS=0`), `hybrid-fifo` (gateway
+  `TOKEN_BUDGET=KV_POOL_TOKENS`, `SCHEDULER_AGING_MS=0`), `hybrid-aging` (same
+  with `SCHEDULER_AGING_MS=2000`). Common benchmark config:
+  `SIM_PARALLEL=4`, `MAX_CONCURRENT=4`, `KV_POOL_TOKENS=8192`, `MAX_QUEUE=64`,
+  `QUEUE_WAIT_TIMEOUT_MS=30000`, client timeout 120 s,
+  `ALLOW_APPROX_TOKENIZER=1`, `BACKEND_CONTEXT_TOKENS=0`,
+  `DEFAULT_MAX_OUTPUT_TOKENS=2048`, `MAX_OUTPUT_TOKENS=2048`,
+  `SIM_PREFILL_TPS=1500`, and the default `SIM_DECODE_TPS`. Calibration is a
+  20 s direct run at 1.0 req/s, seed 1; capacity = successful requests /
+  wall_s (0.4822 req/s in the recorded run: 21 successes over 43.554 s).
+  Offered rates are `round(capacity * factor, 4)` for factors 0.5, 0.8, 1.0,
+  1.3, 1.7 (0.2411, 0.3857, 0.4822, 0.6268, 0.8197 in the recorded run); then
+  each mode × rate × seed (1, 2, 3) runs 60 s. Every run starts a fresh mock
+  (and gateway when used) on free loopback ports, runs one loadgen process,
+  captures mock `/stats` and gateway `/metrics` plus loadgen JSON/markdown/logs
+  and run metadata, then stops both processes. `plan.json` and `manifest.json`
+  describe the run; raw artifacts go to `bench/results/raw/` (git-ignored).
+  Parameters such as `-Rates`, `-SkipCalibration`, `-SkipBuild`, `-Clean`,
+  `-OutDir`, `-Modes`, `-Seeds`, and `-Duration` allow shorter runs.
+- **Summary generator (`bench/summarize-sim.ps1`):** reads `plan.json` and
+  every measurement run's metadata, loadgen JSON, mock stats, and gateway
+  metrics; writes `bench/results/SUMMARY-sim.md` with `mean [min - max]` cells
+  over seeds, per-class latency, outcomes/throughput, gateway scheduler
+  metrics, error-code totals, and consistency checks (leaked gauges,
+  usage-missing, client failure codes). It aggregates facts only and does not
+  rank modes or claim causes.
+- **Recorded run:** 60 measurement runs (4 modes × 5 rates × 3 seeds, 60 s
+  each) plus the calibration run; configuration, tables, error codes,
+  consistency checks, and anomalies are in `bench/results/SUMMARY-sim.md`.
+  Across the 60 runs: 1980 requests, 1803 successes, 92 explicit rejects, and
+  85 failures. Failures were `kv_pool_exhausted` (72) and `stream_abort` (13),
+  only in `direct` and `slots-only`; explicit rejects were all
+  `queue_wait_timeout` (92), only in `hybrid-fifo` and `hybrid-aging`. Mock
+  `kv_failures` totaled 85 across 24 runs and `kv_peak` reached 8192 in 7 runs.
+  Gateway totals over 45 gateway runs: `completed_total=1351`,
+  `upstream_error_total=42`, `queue_timeout_total=92`, `rejected_total=0`,
+  `cancelled_total=0`, `timeout_total=0`, `skipped_ahead_total=0`,
+  `aged_barrier_total=760` (nonzero in 40 of 45 runs), and
+  `usage_missing_total=0`. All post-run gauges settled in all 60 runs. The
+  summary's Git field is `f958d44-dirty` because the benchmark ran before this
+  stage was committed; the runner now merges cargo build output into the
+  success stream so a successful release build does not trigger PowerShell
+  5.1 `NativeCommandError` when the caller redirects streams.
 
 ## Metrics (`GET /metrics`)
 
@@ -809,7 +975,16 @@ capacity, and a closed reply before grant returning capacity and continuing
 dispatch), scheduler metrics (including separate `oversize_rejected_total` and
 `context_rejected_total` counters), token counters, and `/healthz` liveness
 (`200 ok` then `503 scheduler_stopped` after the test-only actor stop hook).
-Mock unit tests cover config defaults/overrides/validation.
+Mock unit tests cover config defaults/overrides/validation (including
+`SIM_PARALLEL`, `SIM_DECODE_TPS`, `SIM_PREFILL_TPS`, and `KV_POOL_TOKENS`) and
+the shared KV pool accounting: start reservation, growth, peak, rejection
+without changing usage, release and reuse, cancellation freeing prompt plus
+generated tokens, and unbounded-pool tracking. `loadgen` unit tests cover CLI
+parsing and output-path resolution, three-letter prompt/tag invariants,
+deterministic seeded schedules and mix parsing, nearest-rank percentiles, and
+summary counts/rates/error codes/goodput; runner tests cover SSE
+token/usage/`[DONE]` parsing, malformed data lines, and JSON error-code
+extraction.
 
 ## Uncertainties / limitations
 
@@ -939,3 +1114,38 @@ Mock unit tests cover config defaults/overrides/validation.
 - **Metrics snapshots:** counters are independent atomics; a snapshot is
   point-in-time, not a cross-counter transaction. Tests poll `/metrics` until
   the expected settled state before asserting sums.
+- **Simulator fidelity (Stage 5a):** the simulator is calibrated from one
+  machine's Config C Ollama E3 run. It models parallel slots, shared KV,
+  prefill/decode timing, and rejection/abort, but not continuous batching,
+  backend-internal scheduling, prefix caching, context shift, KV preemption,
+  GPU/kernel variability, or host contention. `SIM_PREFILL_TPS=1500` was not
+  measured by the probe. Decode rates are indexed only by active stream count
+  and hold the last configured entry beyond the list (no interpolation or
+  extrapolation). Timing uses per-token sleeps, so timer wakeup jitter and
+  stream write backpressure affect observed times.
+- **Simulator KV no-preemption:** prompt KV is checked only after a slot is
+  granted, and growth failure aborts the response mid-stream rather than
+  preempting another request. A prompt that does not fit at start returns 500
+  `kv_pool_exhausted` even if a running request would eventually free enough
+  KV. This differs from real vLLM-style preemption and can produce failures a
+  preempting server would avoid.
+- **Mock token accounting is word-based:** prompt tokens in sim mode (and
+  `usage.prompt_tokens`) are whitespace-separated words, not model tokens. The
+  loadgen's three-letter-word prompts make chars/4 match that count, but real
+  tokenizers and chat templates are not represented.
+- **loadgen scope/limits:** single-process load generator with open-loop
+  planned arrivals; if the host cannot spawn/send at the planned times,
+  `send_ms` records the actual send time rather than the planned time. There
+  are no retries, no TLS (`http://` only), only chat-completions streaming,
+  and a 17,576-request unique-tag limit per run (scheduling more fails).
+  Success requires `[DONE]` plus a usage chunk; latency percentiles exclude
+  rejected/failed requests; `wall_s` includes drain after the arrival window,
+  so goodput includes idle tail time when the system is not saturated. Error
+  bodies are read up to 64 KiB; SSE lines over 1 MiB fail the request.
+- **Benchmark methodology:** calibration is one 20 s direct-mode run with seed
+  1; its capacity estimate (successful requests / `wall_s`) sets the offered
+  rate ladder for all modes. Runs use fresh processes on loopback ports on one
+  Windows host with PowerShell 5.1, one run at a time, and fixed seeds so
+  offered schedules match across modes; the gateway and mock still share host
+  CPU/timer resources. The summary reports facts and min-max over three seeds
+  only, not confidence intervals or causal attribution.
