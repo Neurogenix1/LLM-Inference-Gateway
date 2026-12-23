@@ -19,10 +19,12 @@
     <run>-gateway.log / .err              gateway stdout / stderr
 
 .PARAMETER Modes
-  direct        loadgen -> mock, no gateway
-  slots-only    gateway TOKEN_BUDGET=0, strict FIFO slot queue
-  hybrid-fifo   gateway TOKEN_BUDGET=KV_POOL_TOKENS, SCHEDULER_AGING_MS=0
-  hybrid-aging  gateway TOKEN_BUDGET=KV_POOL_TOKENS, SCHEDULER_AGING_MS=2000
+  direct              loadgen -> mock, no gateway
+  slots-only          gateway TOKEN_BUDGET=0, strict FIFO slot queue
+  hybrid-fifo         gateway TOKEN_BUDGET=KV_POOL_TOKENS, SCHEDULER_AGING_MS=0
+  hybrid-aging        gateway TOKEN_BUDGET=KV_POOL_TOKENS, SCHEDULER_AGING_MS=2000
+  hybrid-aging-<ms>   gateway TOKEN_BUDGET=KV_POOL_TOKENS, SCHEDULER_AGING_MS=<ms>
+                      (supported sweep values: 0, 2000, 15000, 600000)
 
 .PARAMETER Rates
   Explicit offered rates in req/s. When omitted, a calibration run estimates
@@ -248,6 +250,34 @@ function Get-ModeConfig {
                 AgingMs = 2000
             }
         }
+        'hybrid-aging-0' {
+            return [pscustomobject]@{
+                Gateway = $true
+                TokenBudget = $script:KvPoolTokens
+                AgingMs = 0
+            }
+        }
+        'hybrid-aging-2000' {
+            return [pscustomobject]@{
+                Gateway = $true
+                TokenBudget = $script:KvPoolTokens
+                AgingMs = 2000
+            }
+        }
+        'hybrid-aging-15000' {
+            return [pscustomobject]@{
+                Gateway = $true
+                TokenBudget = $script:KvPoolTokens
+                AgingMs = 15000
+            }
+        }
+        'hybrid-aging-600000' {
+            return [pscustomobject]@{
+                Gateway = $true
+                TokenBudget = $script:KvPoolTokens
+                AgingMs = 600000
+            }
+        }
         default {
             throw "unknown mode $Mode"
         }
@@ -417,7 +447,8 @@ function Invoke-BenchRun {
 # Normalize list-valued parameters and validate before building or running
 # ---------------------------------------------------------------------------
 
-$allowedModes = @('direct', 'slots-only', 'hybrid-fifo', 'hybrid-aging')
+$allowedModes = @('direct', 'slots-only', 'hybrid-fifo', 'hybrid-aging',
+    'hybrid-aging-0', 'hybrid-aging-2000', 'hybrid-aging-15000', 'hybrid-aging-600000')
 $modeList = @(ConvertTo-StringList -Value $Modes)
 if ($modeList.Count -eq 0) {
     throw 'at least one mode is required'
