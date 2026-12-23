@@ -25,7 +25,7 @@ qwen3:4b    359d7dd4bcda    3.9 GB    100% GPU     4096       4 minutes from now
 - Live `llama-server.exe` command line (PID 1556, same before and after the run):
 
 ```text
-C:\Users\<user>\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe --model C:\Users\<user>\.ollama\models\blobs\sha256-3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f --port 58466 --host 127.0.0.1 --no-webui --offline -c 8192 -np 2 --log-verbosity 4 --no-log-prefix --no-log-timestamps --no-jinja --chat-template chatml --no-mmap --flash-attn auto -b 1024 -ub 1024 --context-shift --keep 4
+%USERPROFILE%\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe --model %USERPROFILE%\.ollama\models\blobs\sha256-3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f --port 58466 --host 127.0.0.1 --no-webui --offline -c 8192 -np 2 --log-verbosity 4 --no-log-prefix --no-log-timestamps --no-jinja --chat-template chatml --no-mmap --flash-attn auto -b 1024 -ub 1024 --context-shift --keep 4
 ```
 
 - Observed live flags: `-c 8192`, `-np 2`, `-b 1024`, `-ub 1024`, `--context-shift`, `--keep 4`. `ollama ps` reported `CONTEXT 4096` and `100% GPU` both before and after the run.
@@ -78,7 +78,7 @@ Additional facts: backend `prompt_tokens` ranged 135-138 across the 9 requests; 
 ## Anomalies
 
 - `ollama ps` reported `CONTEXT 4096` both before and after the run while the live `llama-server.exe` command line (PID 1556) contained `-c 8192 -np 2` with `--context-shift --keep 4`; `ollama ps` also reported `100% GPU` both times.
-- `server.log` (`C:\Users\<user>\AppData\Local\Ollama\server.log`) was last modified 2026-12-20 22:58:44; its last `starting llama-server` line is from 22:50:37 with `-c 65536 -np 1 ... -b 512 -ub 512`, not the live config B server (PID 1556, `-c 8192 -np 2 ... -b 1024 -ub 1024`). `ollama.exe serve` PID 26648.
+- `server.log` (`%USERPROFILE%\AppData\Local\Ollama\server.log`) was last modified 2026-12-20 22:58:44; its last `starting llama-server` line is from 22:50:37 with `-c 65536 -np 1 ... -b 512 -ub 512`, not the live config B server (PID 1556, `-c 8192 -np 2 ... -b 1024 -ub 1024`). `ollama.exe serve` PID 26648.
 - `ollama ps` `UNTIL` changed from `2 minutes from now` before the run (09:40:31 +03:30) to `4 minutes from now` after the run (09:41:50 +03:30); the model was loaded both before and after.
 - `--vary-prompt` added a 24-char `[vary-<16-hex>] ` prefix to the 562-char base prompt (586 chars per request; approx 141 -> 147 tokens); backend `prompt_tokens` ranged 135-138 across the 9 unique prefixes.
 - No request errors: all 9 requests recorded HTTP 200, `finish_reason=stop`, `saw_done=true`, and `parse_errors=0`.

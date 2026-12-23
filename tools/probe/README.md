@@ -18,7 +18,7 @@ Run every command from this directory so the default `results/` directory is
 `tools/probe/results/`:
 
 ```powershell
-Set-Location C:\Users\<user>\Desktop\inferenc\tools\probe
+Set-Location <repository-root>\tools\probe
 uv sync
 uv run probe --help
 

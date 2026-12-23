@@ -140,7 +140,7 @@ Notes: prompt_tok is backend `usage.prompt_tokens` (truth). prompt tok/s = promp
 
 ## Anomalies
 
-- `server.log` (`C:\Users\<user>\AppData\Local\Ollama\server.log`) was last modified 2026-12-20 22:58:44; its last `starting llama-server` line is from 22:50:37 (prior process) with `-c 65536 -np 1`, not the live config A server. The live `llama-server.exe` PID 8880 command line showed `-c 8192 -np 1` and `-b 1024 -ub 1024`; `ollama ps` showed `CONTEXT 8192` and `100% GPU`. `ollama.exe serve` PID 28360.
+- `server.log` (`%USERPROFILE%\AppData\Local\Ollama\server.log`) was last modified 2026-12-20 22:58:44; its last `starting llama-server` line is from 22:50:37 (prior process) with `-c 65536 -np 1`, not the live config A server. The live `llama-server.exe` PID 8880 command line showed `-c 8192 -np 1` and `-b 1024 -ub 1024`; `ollama ps` showed `CONTEXT 8192` and `100% GPU`. `ollama.exe serve` PID 28360.
 - Before the runs `ollama ps` was empty at 23:26:56 +03:30; E2 en loaded the model (new `llama-server.exe` PID 8880).
 - E5 calibration: 4046 chars, approx 1012 tokens, backend `prompt_tokens` 763, ratio 0.754, status 200, completion_tokens 1, finish_reason `length`, content_chars 0, reasoning_chars 4 (`"content":"","reasoning":"Okay"`), elapsed 804.7 ms; no error body.
 - E5 target 1.25: approx requested 13582, actual approx 13598, sent chars 54392, calibrated sent 10252.2. E5 target 1.60: approx requested 17385, actual approx 17402, sent chars 69605, calibrated sent 13120.3.

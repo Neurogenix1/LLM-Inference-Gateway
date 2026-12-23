@@ -26,7 +26,7 @@ qwen3:4b    359d7dd4bcda    3.9 GB    100% GPU     2048       3 minutes from now
 - Live `llama-server.exe` command line (PID 12420, same before and after the run):
 
 ```text
-C:\Users\<user>\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe --model C:\Users\<user>\.ollama\models\blobs\sha256-3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f --port 49567 --host 127.0.0.1 --no-webui --offline -c 8192 -np 4 --log-verbosity 4 --no-log-prefix --no-log-timestamps --no-jinja --chat-template chatml --no-mmap --flash-attn auto -b 1024 -ub 1024 --context-shift --keep 4
+%USERPROFILE%\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe --model %USERPROFILE%\.ollama\models\blobs\sha256-3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f --port 49567 --host 127.0.0.1 --no-webui --offline -c 8192 -np 4 --log-verbosity 4 --no-log-prefix --no-log-timestamps --no-jinja --chat-template chatml --no-mmap --flash-attn auto -b 1024 -ub 1024 --context-shift --keep 4
 ```
 
 - Observed live flags: `-c 8192`, `-np 4`, `-b 1024`, `-ub 1024`, `--context-shift`, `--keep 4`. `ollama ps` reported `CONTEXT 2048` and `100% GPU` both before and after the run.

@@ -327,8 +327,7 @@ mod tests {
         assert!((default.large - 0.2).abs() < 1e-12);
         assert_eq!(default.oversize, 0.0);
 
-        let with_oversize =
-            parse_mix("small=0.76,large=0.19,oversize=0.05").expect("oversize mix");
+        let with_oversize = parse_mix("small=0.76,large=0.19,oversize=0.05").expect("oversize mix");
         assert!((with_oversize.small - 0.76).abs() < 1e-12);
         assert!((with_oversize.large - 0.19).abs() < 1e-12);
         assert!((with_oversize.oversize - 0.05).abs() < 1e-12);

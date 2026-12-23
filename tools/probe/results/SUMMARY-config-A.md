@@ -149,7 +149,7 @@ Notes: prompt_tok is backend usage.prompt_tokens (truth). prompt tok/s = prompt_
 
 ## Anomalies
 
-- `server.log` (`C:\Users\<user>\AppData\Local\Ollama\server.log`) was last modified 2026-12-20 22:58:44; its last `starting llama-server` line is from 22:50:37 (prior process) with `-c 65536 -np 1`, not the config A server. The running config A `llama-server.exe` process (PID 27920) command line showed `-c 8192 -np 1` and `-b 1024 -ub 1024`; `ollama ps` showed `CONTEXT 8192`.
+- `server.log` (`%USERPROFILE%\AppData\Local\Ollama\server.log`) was last modified 2026-12-20 22:58:44; its last `starting llama-server` line is from 22:50:37 (prior process) with `-c 65536 -np 1`, not the config A server. The running config A `llama-server.exe` process (PID 27920) command line showed `-c 8192 -np 1` and `-b 1024 -ub 1024`; `ollama ps` showed `CONTEXT 8192`.
 - E1 cold repeat 1 included model load: headers 6909.9 ms, TTFT first-any 6910.4 ms, TTFT content 13245.4 ms, completion_tokens 559, reasoning_chars 2195, content_chars 466. Cold repeats 2-3 and warm repeats 1-3 all had completion_tokens 498, reasoning_chars 2145, content_chars 224. With `--repeat 3`, only cold repeat 1 was cold.
 - E5 sent approx 10009 tokens; all 3 repeats returned HTTP 200 with outcome `truncated`, backend `usage.prompt_tokens` 7834 (ratio 0.783), completion_tokens 1, content_chars 0. Response body excerpt: `"content":"","reasoning":"Okay"`, finish_reason `length`.
 - E7 all 3 repeats: HTTP 200, completion_tokens 20, finish_reason `length`, content_chars 0, reasoning_chars 94, `content_empty_while_reasoning` = yes.

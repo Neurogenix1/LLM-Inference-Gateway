@@ -97,15 +97,13 @@ where
             "--timeout" => timeout = Some(take_value(&mut iter, inline, "--timeout")?),
             "--model" => model = Some(take_value(&mut iter, inline, "--model")?),
             "--small-prompt-tokens" => {
-                small_prompt_tokens =
-                    Some(take_value(&mut iter, inline, "--small-prompt-tokens")?)
+                small_prompt_tokens = Some(take_value(&mut iter, inline, "--small-prompt-tokens")?)
             }
             "--small-max-tokens" => {
                 small_max_tokens = Some(take_value(&mut iter, inline, "--small-max-tokens")?)
             }
             "--large-prompt-tokens" => {
-                large_prompt_tokens =
-                    Some(take_value(&mut iter, inline, "--large-prompt-tokens")?)
+                large_prompt_tokens = Some(take_value(&mut iter, inline, "--large-prompt-tokens")?)
             }
             "--large-max-tokens" => {
                 large_max_tokens = Some(take_value(&mut iter, inline, "--large-max-tokens")?)
@@ -115,8 +113,7 @@ where
                     Some(take_value(&mut iter, inline, "--oversize-prompt-tokens")?)
             }
             "--oversize-max-tokens" => {
-                oversize_max_tokens =
-                    Some(take_value(&mut iter, inline, "--oversize-max-tokens")?)
+                oversize_max_tokens = Some(take_value(&mut iter, inline, "--oversize-max-tokens")?)
             }
             other => {
                 return Err(format!(
@@ -225,11 +222,7 @@ fn parse_positive(raw: &str, flag: &str) -> Result<f64, String> {
     Ok(value)
 }
 
-fn parse_positive_usize(
-    raw: Option<&str>,
-    default: usize,
-    flag: &str,
-) -> Result<usize, String> {
+fn parse_positive_usize(raw: Option<&str>, default: usize, flag: &str) -> Result<usize, String> {
     match raw {
         None => Ok(default),
         Some(raw) => {
