@@ -1,4 +1,4 @@
-# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 + Stage 4b + Stage 5a — LLM Inference Gateway notes
+# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 + Stage 4b + Stage 5a + Stage 5a.2 + Stage 5b — LLM Inference Gateway notes
 
 ## Structure
 
@@ -39,19 +39,31 @@ mock-backend/
                                 word count, kv_pool_exhausted response, serve()
   src/main.rs                   mock-backend binary
 loadgen/
-  src/cli.rs                    flag parsing, output path resolution, usage text
+  src/cli.rs                    flag parsing (incl. class prompt/max-token overrides),
+                                output path resolution, usage text
   src/workload.rs               seeded SplitMix64 PRNG, Poisson arrival schedule,
-                                small/large prompt construction, unique tags
+                                three-class mix (small/large/oversize), per-class
+                                prompt/max-token limits, unique tags
   src/runner.rs                 per-request HTTP/SSE execution, timeouts, outcomes,
-                                usage/TTFT extraction, error codes
-  src/summary.rs                nearest-rank percentiles, outcome/error/goodput
-                                summary, raw JSON + markdown writers
+                                usage/TTFT/saw_content extraction, error codes
+  src/summary.rs                nearest-rank percentiles, per-class outcome/error/
+                                goodput summary, raw JSON + markdown writers
   src/main.rs                   loadgen binary (open-loop arrivals, task join)
 bench/
-  run-sim.ps1                   Stage 5a benchmark runner: four modes, calibration,
-                                rate ladder, fresh mock/gateway per run, artifacts
+  run-sim.ps1                   Stage 5a/5a.2 benchmark runner: calibration, rate
+                                ladder, aging sweep modes, fresh mock/gateway per
+                                run, artifacts
   summarize-sim.ps1             builds bench/results/SUMMARY-sim.md from raw runs
+  summarize-aging.ps1           builds bench/results/SUMMARY-aging.md from Stage
+                                5a.2 aging sweep runs
+  run-ollama.ps1                Stage 5b real-backend runner (Ollama): verifies
+                                ollama ps, direct/gateway modes, fresh gateway per
+                                run, artifacts; never restarts/reconfigures Ollama
+  summarize-ollama.ps1          builds bench/results/SUMMARY-ollama.md from raw
+                                Stage 5b runs (empty content, oversize outcomes)
   results/SUMMARY-sim.md        committed Stage 5a simulator benchmark summary
+  results/SUMMARY-aging.md      committed Stage 5a.2 aging sweep summary
+  results/SUMMARY-ollama.md     committed Stage 5b Ollama benchmark summary
   results/raw/                  raw benchmark artifacts (git-ignored)
 docs/
   real-backend-findings.md      measurements from one real-backend machine and the
@@ -71,7 +83,15 @@ cargo run -p loadgen -- --url http://127.0.0.1:9000/v1/chat/completions `
 cargo test --workspace
 powershell -ExecutionPolicy Bypass -File bench/run-sim.ps1
 powershell -ExecutionPolicy Bypass -File bench/summarize-sim.ps1
+powershell -ExecutionPolicy Bypass -File bench/run-sim.ps1 -Modes hybrid-aging-0,hybrid-aging-2000,hybrid-aging-15000,hybrid-aging-600000 -Rates 0.4822,0.6268
+powershell -ExecutionPolicy Bypass -File bench/summarize-aging.ps1
+powershell -ExecutionPolicy Bypass -File bench/run-ollama.ps1
+powershell -ExecutionPolicy Bypass -File bench/summarize-ollama.ps1
 ```
+
+`run-ollama.ps1` targets an already-running Ollama server with the requested
+model loaded at 100% GPU and context 4096; it never restarts or reconfigures
+Ollama.
 
 Gateway env vars (defaults): `MAX_CONCURRENT=4`, `MAX_QUEUE=16`,
 `BACKEND_URL=http://127.0.0.1:9000`, `PORT=8080`, `HEADER_TIMEOUT_MS=30000`,
@@ -628,6 +648,123 @@ longer requests. An exact tokenizer keeps admission counts trustworthy;
   success stream so a successful release build does not trigger PowerShell
   5.1 `NativeCommandError` when the caller redirects streams.
 
+## Stage 5a.2 — aging sweep
+
+- **Modes (`bench/run-sim.ps1`):** adds explicit aging sweep modes
+  `hybrid-aging-0`, `hybrid-aging-2000`, `hybrid-aging-15000`, and
+  `hybrid-aging-600000`, all gateway modes with `TOKEN_BUDGET=KV_POOL_TOKENS`
+  and `SCHEDULER_AGING_MS` set to the suffix value (`0`, `2000`, `15000`,
+  `600000`). `hybrid-aging` remains the Stage 5a 2000 ms mode; `direct`,
+  `slots-only`, and `hybrid-fifo` are unchanged. Supplying explicit `-Rates`
+  skips calibration, as in Stage 5a.
+- **Summary generator (`bench/summarize-aging.ps1`):** reads `plan.json`, every
+  run's metadata, loadgen JSON, mock `/stats`, and gateway `/metrics`; writes
+  `bench/results/SUMMARY-aging.md` with pooled per-class outcomes and
+  nearest-rank latency (`p50` with per-seed range, `p95` when pooled successes
+  >= 20, `p99` when >= 100), gateway scheduler counters, error-code totals, and
+  consistency checks (post-run gauges, `usage_missing_total`, client failure
+  codes). It aggregates facts only and does not rank settings or claim causes.
+- **Recorded run:** 30 measurement runs (5 modes × 2 offered rates × 3 seeds),
+  300 s per run, 180 s client timeout; calibration was skipped and explicit
+  rates were `0.4822` and `0.6268` req/s. Mix was `small=0.8,large=0.2` (small
+  200 prompt words / `max_tokens=150`; large 2500 / 800). Mock:
+  `SIM_PARALLEL=4`, `KV_POOL_TOKENS=8192`, `SIM_PREFILL_TPS=1500`, default
+  decode table. Gateway: `MAX_CONCURRENT=4`, `MAX_QUEUE=64`,
+  `QUEUE_WAIT_TIMEOUT_MS=60000`, `TOKEN_BUDGET=8192`,
+  `BACKEND_CONTEXT_TOKENS=0`, `ALLOW_APPROX_TOKENIZER=1`,
+  `DEFAULT_MAX_OUTPUT_TOKENS=2048`, `MAX_OUTPUT_TOKENS=2048`; the five modes
+  were `direct` (no gateway), `hybrid-aging-0`, `hybrid-aging-2000`,
+  `hybrid-aging-15000`, and `hybrid-aging-600000`.
+- **Recorded totals:** 5320 requests, 4651 successes, 565 explicit rejects
+  (all `queue_wait_timeout`), and 104 failures (`kv_pool_exhausted=92`,
+  `stream_abort=12`). Client-side `stream_abort` occurred in 4 of 30 runs.
+  Post-run mock/gateway gauges were settled in all 30 runs and
+  `usage_missing_total` was 0 in all 30. In the scheduler counters,
+  `skipped_ahead_total` was 0 for `hybrid-aging-0` and `hybrid-aging-2000`,
+  22 and 17 (sums over three seeds at 0.4822/0.6268 req/s) for
+  `hybrid-aging-15000`, and 284 and 220 for `hybrid-aging-600000`;
+  `aged_barrier_total` was 0 for `hybrid-aging-600000` and nonzero for the
+  other gateway modes. Per-rate outcomes, latency, and counter ranges are in
+  `bench/results/SUMMARY-aging.md`. The summary reports facts only.
+
+## Stage 5b — real-backend benchmark (Ollama)
+
+- **Runner (`bench/run-ollama.ps1`):** runs against an already-running Ollama
+  server without restarting or reconfiguring it. It verifies `ollama ps` shows
+  `qwen3:4b` at `100% GPU` and context `4096`, builds release loadgen (and
+  gateway unless `-SkipBuild`), optionally calibrates direct-mode capacity,
+  then runs each requested mode × rate × seed. Modes: `direct` (loadgen →
+  Ollama) and `gateway` (loadgen → fresh gateway process → Ollama). One
+  loadgen process runs per measurement; gateway runs capture `/metrics` before
+  stopping the gateway. Raw artifacts go to `bench/results/raw/ollama`
+  (git-ignored). Defaults: calibration direct at 0.5 req/s for 30 s, seed 1;
+  rate factors 0.8, 1.0, 1.3; measurement duration 180 s; seeds 1, 2, 3; client
+  timeout 180 s; mix `small=0.76,large=0.19,oversize=0.05`; class limits small
+  200 prompt words / `max_tokens=768`, large 2500 / 1024, oversize 5000 / 1024.
+  Parameters cover modes, rates/factors, duration, seeds, timeout, mix, model,
+  Ollama URL, class limits, gateway settings, output directory, and build/clean
+  skips.
+- **Loadgen additions:** a third class, `oversize`, with defaults 5000 prompt
+  words and `max_tokens=1024`; `--mix` accepts optional
+  `oversize=<fraction>` (default 0) and requires the fractions to sum to 1;
+  new class flags `--small-prompt-tokens`, `--small-max-tokens`,
+  `--large-prompt-tokens`, `--large-max-tokens`,
+  `--oversize-prompt-tokens`, and `--oversize-max-tokens` accept positive
+  integers. Loadgen records `saw_content`, which becomes true on the first
+  non-empty visible `delta.content` chunk; chunks with only reasoning or other
+  non-`content` deltas do not set it. Summary output includes an `oversize`
+  per-class row.
+- **Summary generator (`bench/summarize-ollama.ps1`):** writes
+  `bench/results/SUMMARY-ollama.md` with per-class outcomes, successful
+  responses with empty content, pooled nearest-rank latency, observed
+  `usage.prompt_tokens`, goodput, oversize silent-truncation vs explicit-413
+  counts, gateway metrics, and consistency checks. Silent truncation is
+  defined as an HTTP 200 success with `usage.prompt_tokens < 4500` (90% of the
+  configured 5000-word oversize target); this is a factual classification under
+  that threshold, not a claim about backend internals.
+- **Recorded configuration:** calibration (direct, 0.5 req/s, 30 s, seed 1)
+  produced 18 successes (13 small, 4 large, 1 oversize) over
+  `wall_s=153.1079027`, giving capacity `0.1175641471` req/s (reported as
+  `0.1176`). Offered rates were `0.0941`, `0.1176`, and `0.1528` req/s
+  (factors 0.8, 1.0, 1.3). Gateway env: `MAX_CONCURRENT=2`,
+  `BACKEND_PARALLEL=2`, `BACKEND_CONTEXT_TOKENS=4096`, `TOKEN_BUDGET=8192`,
+  `ALLOW_APPROX_TOKENIZER=1`, `MAX_QUEUE=64`, `QUEUE_WAIT_TIMEOUT_MS=60000`,
+  `SCHEDULER_AGING_MS=2000`; other timeout/output defaults were
+  `HEADER_TIMEOUT_MS=30000`, `IDLE_TIMEOUT_MS=15000`,
+  `DEFAULT_MAX_OUTPUT_TOKENS=1024`, `MAX_OUTPUT_TOKENS=2048`. Requests sent
+  `stream: true` and `stream_options.include_usage: true`, so
+  `NONSTREAM_TIMEOUT_MS` did not apply. `ollama ps` showed
+  `qwen3:4b ... 100% GPU ... 4096`; the Ollama server was not restarted or
+  reconfigured.
+- **Recorded outcomes:** 18 measurement runs (2 modes × 3 rates × 3 seeds)
+  produced 440 requests, 428 successes, 12 explicit rejects, and 0 failures.
+  Direct mode: 220 requests, 220 successes. Gateway mode: 220 requests, 208
+  successes, 12 explicit rejects. Explicit-reject codes were
+  `context_exceeded=3` (all oversize requests) and `queue_wait_timeout=9` (2 at
+  0.1176 req/s and 7 at 0.1528 req/s). All 9 gateway runs ended with
+  `in_flight=queued=tokens_reserved=0` and `usage_missing_total=0`; there were
+  0 upstream errors, 0 gateway timeouts, and 0 client-side failure codes across
+  all 18 runs. The gateway log contained only the startup error-level message
+  about missing `TOKENIZER_PATH` under `ALLOW_APPROX_TOKENIZER=1`.
+- **Oversize requests:** only 3 oversize requests occurred per mode (n=1 at
+  each offered rate, with the same seeds across rates), so the sample is small
+  and correlated. In direct mode all 3 returned HTTP 200 with
+  `usage.prompt_tokens=4095`; under the 4500 threshold all 3 are classified as
+  silent truncation. In gateway mode all 3 returned HTTP 413 `context_exceeded`
+  and none succeeded.
+- **Empty content:** 238 of 428 successful responses (55.61%) had no non-empty
+  visible `delta.content` chunk. By class, the observed empty-content share was
+  roughly 64–75% for small and 0–8% for large across rates/modes; any stream
+  with only reasoning or other non-`content` deltas counts as empty. The
+  loadgen metric does not inspect reasoning content or determine a cause.
+- **Latency and prompt tokens:** for successful small requests, pooled
+  total-time p50 was direct `20546.5 / 27763.1 / 47652.1` ms and gateway
+  `22466.5 / 34424.5 / 38993.0` ms at offered rates
+  `0.0941 / 0.1176 / 0.1528` req/s. Observed `usage.prompt_tokens` ranged
+  211–212 for small, 2511–2512 for large, and 4095 for direct oversize. Full
+  per-class latency, goodput, and gateway counter tables are in
+  `bench/results/SUMMARY-ollama.md`.
+
 ## Metrics (`GET /metrics`)
 
 Existing Stage 1.5 fields: `in_flight`, `queued`, `rejected_total`,
@@ -1142,10 +1279,47 @@ extraction.
   rejected/failed requests; `wall_s` includes drain after the arrival window,
   so goodput includes idle tail time when the system is not saturated. Error
   bodies are read up to 64 KiB; SSE lines over 1 MiB fail the request.
-- **Benchmark methodology:** calibration is one 20 s direct-mode run with seed
-  1; its capacity estimate (successful requests / `wall_s`) sets the offered
-  rate ladder for all modes. Runs use fresh processes on loopback ports on one
-  Windows host with PowerShell 5.1, one run at a time, and fixed seeds so
-  offered schedules match across modes; the gateway and mock still share host
-  CPU/timer resources. The summary reports facts and min-max over three seeds
-  only, not confidence intervals or causal attribution.
+- **Simulator benchmark methodology (Stage 5a/5a.2):** calibration (when not
+  skipped) is one 20 s direct-mode run with seed 1; its capacity estimate
+  (successful requests / `wall_s`) sets the offered rate ladder for all modes.
+  The Stage 5a.2 sweep skipped calibration and used explicit offered rates.
+  Runs use fresh processes on loopback ports on one Windows host with
+  PowerShell 5.1, one run at a time, and fixed seeds so offered schedules match
+  across modes; the gateway and mock still share host CPU/timer resources. The
+  summaries report facts and min-max over three seeds only, not confidence
+  intervals or causal attribution.
+- **Aging sweep scope (Stage 5a.2):** the sweep covers five modes at two
+  offered rates with three seeds and 300 s runs on the calibrated simulator.
+  The summary pools latency across seeds using nearest-rank percentiles and
+  requires at least 20 / 100 successful observations for p95/p99 (otherwise
+  `-`); gateway scheduler counters are run-level, not per-class. Results are
+  descriptive min-max ranges without confidence intervals or causal
+  attribution, and the simulator-fidelity limitations above apply. In these
+  300 s runs with 60 s queue-wait timeout, `hybrid-aging-600000` recorded zero
+  `aged_barrier_total`.
+- **Ollama benchmark scope (Stage 5b):** measurements cover one `qwen3:4b`
+  instance at 100% GPU / context 4096 on one host, one fixed gateway
+  configuration, 18 runs of 180 s, and three seeds. Runs were serial against
+  the same Ollama server; direct and gateway modes each used one loadgen
+  process per run (gateway mode with a fresh gateway per run). The summary
+  reports descriptive counts and per-seed ranges, not confidence intervals or
+  causal claims. `ALLOW_APPROX_TOKENIZER=1` was used without an exact
+  tokenizer, so the gateway logged the startup error-level approximate-counter
+  message; observed `usage.prompt_tokens` came from Ollama.
+- **Oversize sample and threshold (Stage 5b):** the 5% oversize mix produced
+  only 3 oversize requests per mode, so silent-truncation and 413 outcomes are
+  descriptive and not precise rate estimates. Silent truncation is defined
+  solely as an HTTP 200 with `usage.prompt_tokens < 4500` (90% of the
+  configured 5000-word target; direct runs reported 4095); the threshold does
+  not identify backend internals or prove what was dropped.
+- **Empty-content metric (Stage 5b):** `saw_content` is client-visible
+  streaming content: a successful response with no non-empty `delta.content`
+  chunk is counted as empty even if reasoning deltas arrived or
+  `completion_tokens` was nonzero. This measures a client-visible outcome only
+  and does not inspect hidden reasoning, finish reasons, or establish why
+  content was empty.
+- **Stage 5b coverage gaps:** only streaming (`stream: true`) chat completions
+  were exercised, so non-streaming paths, tools, content arrays, and
+  multimodal input were not tested against the real backend. The model and
+  context configuration were fixed to the measured Ollama setup; other
+  models, backend parallelism, contexts, and hosts were not swept.
