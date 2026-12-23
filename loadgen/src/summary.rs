@@ -7,9 +7,7 @@ use serde::Serialize;
 
 use crate::cli::Args;
 use crate::runner::{Outcome, RequestRecord};
-use crate::workload::{
-    Mix, RequestClass, LARGE_MAX_TOKENS, LARGE_PROMPT_TOKENS, SMALL_MAX_TOKENS, SMALL_PROMPT_TOKENS,
-};
+use crate::workload::{Mix, RequestClass};
 
 #[derive(Debug, Serialize)]
 pub struct RawOutput {
@@ -37,6 +35,8 @@ pub struct RawConfig {
     pub small_max_tokens: usize,
     pub large_prompt_tokens: usize,
     pub large_max_tokens: usize,
+    pub oversize_prompt_tokens: usize,
+    pub oversize_max_tokens: usize,
 }
 
 impl RawConfig {
@@ -49,10 +49,12 @@ impl RawConfig {
             seed: args.seed,
             mix: args.mix,
             timeout_s: args.timeout_s,
-            small_prompt_tokens: SMALL_PROMPT_TOKENS,
-            small_max_tokens: SMALL_MAX_TOKENS,
-            large_prompt_tokens: LARGE_PROMPT_TOKENS,
-            large_max_tokens: LARGE_MAX_TOKENS,
+            small_prompt_tokens: args.classes.small_prompt_tokens,
+            small_max_tokens: args.classes.small_max_tokens,
+            large_prompt_tokens: args.classes.large_prompt_tokens,
+            large_max_tokens: args.classes.large_max_tokens,
+            oversize_prompt_tokens: args.classes.oversize_prompt_tokens,
+            oversize_max_tokens: args.classes.oversize_max_tokens,
         }
     }
 }
@@ -67,6 +69,7 @@ pub struct SummaryReport {
 pub struct ClassSummaries {
     pub small: GroupSummary,
     pub large: GroupSummary,
+    pub oversize: GroupSummary,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +110,7 @@ pub fn build_summary(records: &[RequestRecord], wall_s: f64) -> SummaryReport {
         by_class: ClassSummaries {
             small: summarize_group(records, Some(RequestClass::Small), wall_s),
             large: summarize_group(records, Some(RequestClass::Large), wall_s),
+            oversize: summarize_group(records, Some(RequestClass::Oversize), wall_s),
         },
     }
 }
@@ -233,9 +237,10 @@ pub fn render_markdown(raw: &RawOutput) -> String {
     let _ = writeln!(out, "- Seed: {}", config.seed);
     let _ = writeln!(
         out,
-        "- Mix: small {:.2}% / large {:.2}%",
+        "- Mix: small {:.2}% / large {:.2}% / oversize {:.2}%",
         config.mix.small * 100.0,
-        config.mix.large * 100.0
+        config.mix.large * 100.0,
+        config.mix.oversize * 100.0
     );
     let _ = writeln!(out, "- Client timeout: {} s", config.timeout_s);
     let _ = writeln!(
@@ -247,6 +252,11 @@ pub fn render_markdown(raw: &RawOutput) -> String {
         out,
         "- Large class: {} prompt tokens, max_tokens {}",
         config.large_prompt_tokens, config.large_max_tokens
+    );
+    let _ = writeln!(
+        out,
+        "- Oversize class: {} prompt tokens, max_tokens {}",
+        config.oversize_prompt_tokens, config.oversize_max_tokens
     );
     let _ = writeln!(out, "- Planned requests: {}", raw.planned_requests);
     let _ = writeln!(out, "- Recorded requests: {}", raw.completed_requests);
@@ -269,6 +279,7 @@ pub fn render_markdown(raw: &RawOutput) -> String {
     let _ = writeln!(out, "| --- | --- | --- | --- | --- | --- | --- | --- |");
     push_outcome_row(&mut out, "small", &summary.by_class.small);
     push_outcome_row(&mut out, "large", &summary.by_class.large);
+    push_outcome_row(&mut out, "oversize", &summary.by_class.oversize);
     push_outcome_row(&mut out, "all", &summary.overall);
 
     out.push('\n');
@@ -285,6 +296,7 @@ pub fn render_markdown(raw: &RawOutput) -> String {
         let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
         push_error_rows(&mut out, "small", &summary.by_class.small);
         push_error_rows(&mut out, "large", &summary.by_class.large);
+        push_error_rows(&mut out, "oversize", &summary.by_class.oversize);
         push_error_rows(&mut out, "all", &summary.overall);
     }
 
@@ -303,6 +315,7 @@ pub fn render_markdown(raw: &RawOutput) -> String {
     let _ = writeln!(out, "| --- | --- | --- | --- | --- | --- | --- | --- |");
     push_latency_row(&mut out, "small", &summary.by_class.small);
     push_latency_row(&mut out, "large", &summary.by_class.large);
+    push_latency_row(&mut out, "oversize", &summary.by_class.oversize);
     push_latency_row(&mut out, "all", &summary.overall);
 
     out.push('\n');
@@ -321,6 +334,7 @@ pub fn render_markdown(raw: &RawOutput) -> String {
     let _ = writeln!(out, "| --- | --- | --- | --- |");
     push_goodput_row(&mut out, "small", &summary.by_class.small);
     push_goodput_row(&mut out, "large", &summary.by_class.large);
+    push_goodput_row(&mut out, "oversize", &summary.by_class.oversize);
     push_goodput_row(&mut out, "all", &summary.overall);
 
     out.push('\n');
@@ -459,6 +473,7 @@ mod tests {
             total_ms,
             prompt_tokens: Some(class.prompt_tokens() as u64),
             completion_tokens,
+            saw_content: true,
             error_message: None,
         }
     }

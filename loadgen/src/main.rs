@@ -53,7 +53,10 @@ async fn run() -> Result<(), String> {
     // spawn a task; never wait for earlier responses before sending the next.
     for arrival in schedule {
         let target = run_start + Duration::from_secs_f64(arrival.planned_ms / 1000.0);
-        let prompt = build_prompt(&arrival.unique_token, arrival.class.prompt_tokens());
+        let prompt = build_prompt(
+            &arrival.unique_token,
+            args.classes.prompt_tokens(arrival.class),
+        );
         sleep_until(target).await;
         let meta = Arc::new(RequestMeta {
             seq: arrival.seq,
@@ -61,7 +64,7 @@ async fn run() -> Result<(), String> {
             unique_token: arrival.unique_token,
             scheduled_ms: arrival.planned_ms,
             prompt,
-            max_tokens: arrival.class.max_tokens(),
+            max_tokens: args.classes.max_tokens(arrival.class),
         });
         let task = tokio::spawn(run_request(
             client.clone(),

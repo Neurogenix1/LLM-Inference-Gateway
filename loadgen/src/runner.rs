@@ -45,6 +45,7 @@ pub struct RequestRecord {
     pub total_ms: f64,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
+    pub saw_content: bool,
     pub error_message: Option<String>,
 }
 
@@ -71,6 +72,7 @@ struct Progress {
     ttft_ms: Option<f64>,
     usage: Option<(u64, u64)>,
     saw_done: bool,
+    saw_content: bool,
 }
 
 #[derive(Debug)]
@@ -106,6 +108,7 @@ pub fn task_failed_record(meta: &RequestMeta, message: String) -> RequestRecord 
         total_ms: 0.0,
         prompt_tokens: None,
         completion_tokens: None,
+        saw_content: false,
         error_message: Some(message),
     }
 }
@@ -141,6 +144,7 @@ pub async fn run_request(
             total_ms,
             prompt_tokens: Some(usage.0),
             completion_tokens: Some(usage.1),
+            saw_content: progress.saw_content,
             error_message: None,
         },
         Ok(Err(error)) => failure_record(&meta, send_ms, total_ms, &progress, error),
@@ -180,6 +184,7 @@ fn failure_record(
         total_ms,
         prompt_tokens: progress.usage.map(|usage| usage.0),
         completion_tokens: progress.usage.map(|usage| usage.1),
+        saw_content: progress.saw_content,
         error_message: error.message,
     }
 }
@@ -319,6 +324,9 @@ fn process_sse_line(
     if progress.ttft_ms.is_none() && chunk_has_token(&value) {
         progress.ttft_ms = Some(elapsed_ms(request_start, Instant::now()));
     }
+    if chunk_has_content(&value) {
+        progress.saw_content = true;
+    }
     if let Some(usage) = extract_usage(&value) {
         progress.usage = Some(usage);
     }
@@ -340,6 +348,22 @@ fn chunk_has_token(value: &Value) -> bool {
                 Some(Value::Array(parts)) => !parts.is_empty(),
                 _ => false,
             })
+    })
+}
+
+fn chunk_has_content(value: &Value) -> bool {
+    let Some(choices) = value.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    choices.iter().any(|choice| {
+        let Some(content) = choice.get("delta").and_then(|delta| delta.get("content")) else {
+            return false;
+        };
+        match content {
+            Value::String(text) => !text.is_empty(),
+            Value::Array(parts) => !parts.is_empty(),
+            _ => false,
+        }
     })
 }
 
@@ -412,6 +436,7 @@ mod tests {
             br#"data: {"choices":[{"delta":{"content":"tok0 "},"finish_reason":null}]}"#;
         process_sse_line(token_line, start, &mut progress).expect("token line");
         assert!(progress.ttft_ms.is_some());
+        assert!(progress.saw_content);
         assert_eq!(progress.usage, None);
 
         let usage_line =
@@ -433,6 +458,17 @@ mod tests {
         let finish = br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
         process_sse_line(finish, start, &mut progress).expect("finish line");
         assert_eq!(progress.ttft_ms, None);
+        assert!(!progress.saw_content);
+    }
+
+    #[test]
+    fn reasoning_only_has_ttft_but_no_visible_content() {
+        let start = Instant::now();
+        let mut progress = Progress::default();
+        let reasoning = br#"data: {"choices":[{"delta":{"content":"","reasoning":"think"}}]}"#;
+        process_sse_line(reasoning, start, &mut progress).expect("reasoning line");
+        assert!(progress.ttft_ms.is_some());
+        assert!(!progress.saw_content);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::workload::{parse_mix, Mix};
+use crate::workload::{parse_mix, ClassConfig, Mix};
 
 pub const DEFAULT_TIMEOUT_S: f64 = 120.0;
 pub const DEFAULT_MODEL: &str = "mock-model";
@@ -20,17 +20,24 @@ REQUIRED:
 
 OPTIONS:
   --mix <SPEC>          Class mix (default: small=0.8,large=0.2). Accepts
-                        small=<f>,large=<f> or a shorthand small fraction.
+                        small=<f>,large=<f>[,oversize=<f>] or a shorthand
+                        small fraction. Oversize defaults to 0.
   --timeout <SECONDS>   Per-request client timeout (default: 120)
   --model <NAME>        Model field sent in requests (default: mock-model)
+  --small-prompt-tokens <N>       Words in small prompts (default: 200)
+  --small-max-tokens <N>          max_tokens for small (default: 150)
+  --large-prompt-tokens <N>       Words in large prompts (default: 2500)
+  --large-max-tokens <N>          max_tokens for large (default: 800)
+  --oversize-prompt-tokens <N>    Words in oversize prompts (default: 5000)
+  --oversize-max-tokens <N>       max_tokens for oversize (default: 1024)
   --help, -h            Show this help
 
 Workload:
-  small: 200 prompt tokens, max_tokens 150
-  large: 2500 prompt tokens, max_tokens 800
-  Every prompt starts with a unique 3-letter token and is built from 3-letter
-  words each followed by one space (4 chars per token), so chars/4 equals the
-  mock backend's whitespace-separated prompt token count.
+  Defaults: small 200 prompt words / max_tokens 150; large 2500 / 800;
+  oversize 5000 / 1024. Every prompt starts with a unique 3-letter token and
+  is built from 3-letter English words each followed by one space (4 chars per
+  word), so chars/4 equals the mock backend's whitespace-separated prompt token
+  count; real tokenizers may count additional tokens.
 ";
 
 #[derive(Debug, Clone)]
@@ -43,6 +50,7 @@ pub struct Args {
     pub out: String,
     pub timeout_s: f64,
     pub model: String,
+    pub classes: ClassConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +72,12 @@ where
     let mut out: Option<String> = None;
     let mut timeout: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut small_prompt_tokens: Option<String> = None;
+    let mut small_max_tokens: Option<String> = None;
+    let mut large_prompt_tokens: Option<String> = None;
+    let mut large_max_tokens: Option<String> = None;
+    let mut oversize_prompt_tokens: Option<String> = None;
+    let mut oversize_max_tokens: Option<String> = None;
 
     while let Some(arg) = iter.next() {
         let (flag, inline) = match arg.split_once('=') {
@@ -82,6 +96,28 @@ where
             "--out" => out = Some(take_value(&mut iter, inline, "--out")?),
             "--timeout" => timeout = Some(take_value(&mut iter, inline, "--timeout")?),
             "--model" => model = Some(take_value(&mut iter, inline, "--model")?),
+            "--small-prompt-tokens" => {
+                small_prompt_tokens =
+                    Some(take_value(&mut iter, inline, "--small-prompt-tokens")?)
+            }
+            "--small-max-tokens" => {
+                small_max_tokens = Some(take_value(&mut iter, inline, "--small-max-tokens")?)
+            }
+            "--large-prompt-tokens" => {
+                large_prompt_tokens =
+                    Some(take_value(&mut iter, inline, "--large-prompt-tokens")?)
+            }
+            "--large-max-tokens" => {
+                large_max_tokens = Some(take_value(&mut iter, inline, "--large-max-tokens")?)
+            }
+            "--oversize-prompt-tokens" => {
+                oversize_prompt_tokens =
+                    Some(take_value(&mut iter, inline, "--oversize-prompt-tokens")?)
+            }
+            "--oversize-max-tokens" => {
+                oversize_max_tokens =
+                    Some(take_value(&mut iter, inline, "--oversize-max-tokens")?)
+            }
             other => {
                 return Err(format!(
                     "unknown argument {other:?}; run with --help for usage"
@@ -109,6 +145,40 @@ where
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_MODEL.to_string());
 
+    let defaults = ClassConfig::default();
+    let classes = ClassConfig {
+        small_prompt_tokens: parse_positive_usize(
+            small_prompt_tokens.as_deref(),
+            defaults.small_prompt_tokens,
+            "--small-prompt-tokens",
+        )?,
+        small_max_tokens: parse_positive_usize(
+            small_max_tokens.as_deref(),
+            defaults.small_max_tokens,
+            "--small-max-tokens",
+        )?,
+        large_prompt_tokens: parse_positive_usize(
+            large_prompt_tokens.as_deref(),
+            defaults.large_prompt_tokens,
+            "--large-prompt-tokens",
+        )?,
+        large_max_tokens: parse_positive_usize(
+            large_max_tokens.as_deref(),
+            defaults.large_max_tokens,
+            "--large-max-tokens",
+        )?,
+        oversize_prompt_tokens: parse_positive_usize(
+            oversize_prompt_tokens.as_deref(),
+            defaults.oversize_prompt_tokens,
+            "--oversize-prompt-tokens",
+        )?,
+        oversize_max_tokens: parse_positive_usize(
+            oversize_max_tokens.as_deref(),
+            defaults.oversize_max_tokens,
+            "--oversize-max-tokens",
+        )?,
+    };
+
     Ok(ParseOutcome::Run(Args {
         url,
         rate,
@@ -118,6 +188,7 @@ where
         out,
         timeout_s,
         model,
+        classes,
     }))
 }
 
@@ -152,6 +223,26 @@ fn parse_positive(raw: &str, flag: &str) -> Result<f64, String> {
         ));
     }
     Ok(value)
+}
+
+fn parse_positive_usize(
+    raw: Option<&str>,
+    default: usize,
+    flag: &str,
+) -> Result<usize, String> {
+    match raw {
+        None => Ok(default),
+        Some(raw) => {
+            let value: usize = raw
+                .trim()
+                .parse()
+                .map_err(|error| format!("invalid {flag} value {raw:?}: {error}"))?;
+            if value == 0 {
+                return Err(format!("{flag} must be at least 1, got {raw:?}"));
+            }
+            Ok(value)
+        }
+    }
 }
 
 fn parse_seed(raw: &str) -> Result<u64, String> {
@@ -228,7 +319,71 @@ mod tests {
         assert_eq!(args.mix.large, 0.2);
         assert_eq!(args.timeout_s, DEFAULT_TIMEOUT_S);
         assert_eq!(args.model, DEFAULT_MODEL);
+        assert_eq!(args.classes.small_prompt_tokens, 200);
+        assert_eq!(args.classes.small_max_tokens, 150);
+        assert_eq!(args.classes.large_prompt_tokens, 2500);
+        assert_eq!(args.classes.large_max_tokens, 800);
+        assert_eq!(args.classes.oversize_prompt_tokens, 5000);
+        assert_eq!(args.classes.oversize_max_tokens, 1024);
         assert_eq!(args.out, "run1");
+    }
+
+    #[test]
+    fn parses_class_limits_and_oversize_mix() {
+        let outcome = parse(&[
+            "--url",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "--rate",
+            "0.2",
+            "--duration",
+            "180",
+            "--seed",
+            "1",
+            "--out",
+            "run",
+            "--model",
+            "qwen3:4b",
+            "--mix",
+            "small=0.76,large=0.19,oversize=0.05",
+            "--small-prompt-tokens",
+            "200",
+            "--small-max-tokens",
+            "768",
+            "--large-prompt-tokens",
+            "2500",
+            "--large-max-tokens",
+            "1024",
+            "--oversize-prompt-tokens",
+            "5000",
+            "--oversize-max-tokens",
+            "1024",
+        ])
+        .expect("valid args");
+        let ParseOutcome::Run(args) = outcome else {
+            panic!("expected run args");
+        };
+        assert_eq!(args.model, "qwen3:4b");
+        assert!((args.mix.small - 0.76).abs() < 1e-12);
+        assert!((args.mix.large - 0.19).abs() < 1e-12);
+        assert!((args.mix.oversize - 0.05).abs() < 1e-12);
+        assert_eq!(args.classes.small_max_tokens, 768);
+        assert_eq!(args.classes.large_max_tokens, 1024);
+        assert_eq!(args.classes.oversize_prompt_tokens, 5000);
+        assert!(parse(&[
+            "--url",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "--rate",
+            "1",
+            "--duration",
+            "1",
+            "--seed",
+            "1",
+            "--out",
+            "x",
+            "--small-max-tokens",
+            "0",
+        ])
+        .is_err());
     }
 
     #[test]

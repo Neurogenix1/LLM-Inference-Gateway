@@ -4,6 +4,8 @@ pub const SMALL_PROMPT_TOKENS: usize = 200;
 pub const SMALL_MAX_TOKENS: usize = 150;
 pub const LARGE_PROMPT_TOKENS: usize = 2500;
 pub const LARGE_MAX_TOKENS: usize = 800;
+pub const OVERSIZE_PROMPT_TOKENS: usize = 5000;
+pub const OVERSIZE_MAX_TOKENS: usize = 1024;
 const UNIQUE_TAG_SPACE: usize = 26 * 26 * 26;
 
 /// Every filler is exactly three ASCII letters. With one trailing space after
@@ -27,20 +29,57 @@ const FILLER_WORDS: &[&str] = &[
 pub enum RequestClass {
     Small,
     Large,
+    Oversize,
 }
 
 impl RequestClass {
+    #[cfg(test)]
     pub fn prompt_tokens(self) -> usize {
         match self {
             Self::Small => SMALL_PROMPT_TOKENS,
             Self::Large => LARGE_PROMPT_TOKENS,
+            Self::Oversize => OVERSIZE_PROMPT_TOKENS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ClassConfig {
+    pub small_prompt_tokens: usize,
+    pub small_max_tokens: usize,
+    pub large_prompt_tokens: usize,
+    pub large_max_tokens: usize,
+    pub oversize_prompt_tokens: usize,
+    pub oversize_max_tokens: usize,
+}
+
+impl Default for ClassConfig {
+    fn default() -> Self {
+        Self {
+            small_prompt_tokens: SMALL_PROMPT_TOKENS,
+            small_max_tokens: SMALL_MAX_TOKENS,
+            large_prompt_tokens: LARGE_PROMPT_TOKENS,
+            large_max_tokens: LARGE_MAX_TOKENS,
+            oversize_prompt_tokens: OVERSIZE_PROMPT_TOKENS,
+            oversize_max_tokens: OVERSIZE_MAX_TOKENS,
+        }
+    }
+}
+
+impl ClassConfig {
+    pub fn prompt_tokens(self, class: RequestClass) -> usize {
+        match class {
+            RequestClass::Small => self.small_prompt_tokens,
+            RequestClass::Large => self.large_prompt_tokens,
+            RequestClass::Oversize => self.oversize_prompt_tokens,
         }
     }
 
-    pub fn max_tokens(self) -> usize {
-        match self {
-            Self::Small => SMALL_MAX_TOKENS,
-            Self::Large => LARGE_MAX_TOKENS,
+    pub fn max_tokens(self, class: RequestClass) -> usize {
+        match class {
+            RequestClass::Small => self.small_max_tokens,
+            RequestClass::Large => self.large_max_tokens,
+            RequestClass::Oversize => self.oversize_max_tokens,
         }
     }
 }
@@ -49,10 +88,12 @@ impl RequestClass {
 pub struct Mix {
     pub small: f64,
     pub large: f64,
+    pub oversize: f64,
 }
 
-/// Accepts `small=<fraction>,large=<fraction>` in any order, or a shorthand
-/// fraction for the small class (for example `0.8`).
+/// Accepts `small=<fraction>,large=<fraction>[,oversize=<fraction>]` in any
+/// order, or a shorthand fraction for the small class (for example `0.8`).
+/// `oversize` defaults to zero when omitted.
 pub fn parse_mix(raw: &str) -> Result<Mix, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -63,15 +104,17 @@ pub fn parse_mix(raw: &str) -> Result<Mix, String> {
         return Ok(Mix {
             small,
             large: 1.0 - small,
+            oversize: 0.0,
         });
     }
 
     let mut small: Option<f64> = None;
     let mut large: Option<f64> = None;
+    let mut oversize: Option<f64> = None;
     for part in trimmed.split(',') {
-        let (name, value) = part
-            .split_once('=')
-            .ok_or_else(|| format!("invalid --mix entry {part:?}; expected small= or large="))?;
+        let (name, value) = part.split_once('=').ok_or_else(|| {
+            format!("invalid --mix entry {part:?}; expected small=, large=, or oversize=")
+        })?;
         let name = name.trim().to_ascii_lowercase();
         let value = parse_fraction(value.trim(), "--mix")?;
         match name.as_str() {
@@ -85,21 +128,31 @@ pub fn parse_mix(raw: &str) -> Result<Mix, String> {
                     return Err("--mix lists the large class more than once".to_string());
                 }
             }
+            "oversize" => {
+                if oversize.replace(value).is_some() {
+                    return Err("--mix lists the oversize class more than once".to_string());
+                }
+            }
             other => {
                 return Err(format!(
-                    "invalid --mix class {other:?}; expected small or large"
+                    "invalid --mix class {other:?}; expected small, large, or oversize"
                 ));
             }
         }
     }
     let small = small.ok_or_else(|| "--mix is missing small=<fraction>".to_string())?;
     let large = large.ok_or_else(|| "--mix is missing large=<fraction>".to_string())?;
-    if (small + large - 1.0).abs() > 1e-6 {
+    let oversize = oversize.unwrap_or(0.0);
+    if (small + large + oversize - 1.0).abs() > 1e-6 {
         return Err(format!(
-            "--mix fractions must sum to 1.0, got small={small} and large={large}"
+            "--mix fractions must sum to 1.0, got small={small}, large={large} and oversize={oversize}"
         ));
     }
-    Ok(Mix { small, large })
+    Ok(Mix {
+        small,
+        large,
+        oversize,
+    })
 }
 
 fn parse_fraction(raw: &str, flag: &str) -> Result<f64, String> {
@@ -180,10 +233,13 @@ pub fn generate_schedule(
         if now_s >= duration_s {
             break;
         }
-        let class = if rng.next_unit() < mix.small {
+        let draw = rng.next_unit();
+        let class = if draw < mix.small {
             RequestClass::Small
-        } else {
+        } else if mix.oversize == 0.0 || draw < mix.small + mix.large {
             RequestClass::Large
+        } else {
+            RequestClass::Oversize
         };
         let seq = arrivals.len();
         let unique_token = unique_tag(seq).ok_or_else(|| {
@@ -249,7 +305,11 @@ mod tests {
 
     #[test]
     fn prompt_chars_and_mock_word_count_match_prompt_tokens() {
-        for class in [RequestClass::Small, RequestClass::Large] {
+        for class in [
+            RequestClass::Small,
+            RequestClass::Large,
+            RequestClass::Oversize,
+        ] {
             let tokens = class.prompt_tokens();
             let tag = unique_tag(7).expect("tag");
             let prompt = build_prompt(&tag, tokens);
@@ -265,17 +325,28 @@ mod tests {
         let default = parse_mix("small=0.8,large=0.2").expect("explicit mix");
         assert!((default.small - 0.8).abs() < 1e-12);
         assert!((default.large - 0.2).abs() < 1e-12);
+        assert_eq!(default.oversize, 0.0);
+
+        let with_oversize =
+            parse_mix("small=0.76,large=0.19,oversize=0.05").expect("oversize mix");
+        assert!((with_oversize.small - 0.76).abs() < 1e-12);
+        assert!((with_oversize.large - 0.19).abs() < 1e-12);
+        assert!((with_oversize.oversize - 0.05).abs() < 1e-12);
 
         let reordered = parse_mix("large=0.25, small=0.75").expect("reordered mix");
         assert_eq!(reordered.small, 0.75);
         assert_eq!(reordered.large, 0.25);
+        assert_eq!(reordered.oversize, 0.0);
 
         let shorthand = parse_mix("0.8").expect("shorthand mix");
         assert!((shorthand.small - 0.8).abs() < 1e-12);
         assert!((shorthand.large - 0.2).abs() < 1e-12);
+        assert_eq!(shorthand.oversize, 0.0);
 
         assert!(parse_mix("").is_err());
         assert!(parse_mix("small=0.8,large=0.3").is_err());
+        assert!(parse_mix("small=0.7,large=0.2,oversize=0.05").is_err());
+        assert!(parse_mix("small=0.8,large=0.2,oversize=0.05").is_err());
         assert!(parse_mix("small=0.8").is_err());
         assert!(parse_mix("medium=1.0").is_err());
         assert!(parse_mix("small=-0.1,large=1.1").is_err());
@@ -288,6 +359,7 @@ mod tests {
         let mix = Mix {
             small: 0.8,
             large: 0.2,
+            oversize: 0.0,
         };
         let first = generate_schedule(4.0, 10.0, 42, mix).expect("schedule");
         let second = generate_schedule(4.0, 10.0, 42, mix).expect("schedule");
@@ -328,6 +400,7 @@ mod tests {
             Mix {
                 small: 1.0,
                 large: 0.0,
+                oversize: 0.0,
             },
         )
         .expect("schedule");
@@ -341,11 +414,26 @@ mod tests {
             Mix {
                 small: 0.0,
                 large: 1.0,
+                oversize: 0.0,
             },
         )
         .expect("schedule");
         assert!(all_large
             .iter()
             .all(|arrival| arrival.class == RequestClass::Large));
+        let all_oversize = generate_schedule(
+            5.0,
+            5.0,
+            1,
+            Mix {
+                small: 0.0,
+                large: 0.0,
+                oversize: 1.0,
+            },
+        )
+        .expect("schedule");
+        assert!(all_oversize
+            .iter()
+            .all(|arrival| arrival.class == RequestClass::Oversize));
     }
 }
