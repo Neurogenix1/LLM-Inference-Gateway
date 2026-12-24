@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
+use axum::http::header::CACHE_CONTROL;
 use axum::http::StatusCode;
+use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
@@ -20,6 +22,10 @@ pub use config::Config;
 use limiter::Limiter;
 use metrics::{Metrics, MetricsSnapshot};
 use tokens::{ApproxCounter, HfTokenCounter, TokenCounter};
+
+/// Dependency-free live dashboard, embedded so the gateway binary still ships
+/// as a single executable with no build step or static-asset directory.
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -67,7 +73,12 @@ fn build_state(config: Config) -> Result<AppState, Box<dyn std::error::Error + S
         }
     };
 
-    let metrics = Arc::new(Metrics::with_token_budget(config.token_budget));
+    let metrics = Arc::new(Metrics::with_limits(
+        config.max_concurrent,
+        config.max_queue,
+        config.token_budget,
+        config.backend_context_tokens,
+    ));
     let limiter = Arc::new(Limiter::with_token_budget(
         config.max_concurrent,
         config.max_queue,
@@ -87,11 +98,18 @@ fn build_state(config: Config) -> Result<AppState, Box<dyn std::error::Error + S
 }
 
 fn router_with_state(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/v1/chat/completions", post(proxy::chat_completions))
         .route("/healthz", get(healthz))
-        .route("/metrics", get(get_metrics))
-        .with_state(state)
+        .route("/metrics", get(get_metrics));
+    // WHY conditionally register the route: the page can send requests through
+    // the gateway, so it must be absent (404) unless DASHBOARD=1 was set.
+    let router = if state.config.dashboard {
+        router.route("/dashboard", get(get_dashboard))
+    } else {
+        router
+    };
+    router.with_state(state)
 }
 
 async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
@@ -109,6 +127,10 @@ async fn healthz(State(state): State<AppState>) -> (StatusCode, Json<serde_json:
 
 async fn get_metrics(State(state): State<AppState>) -> Json<MetricsSnapshot> {
     Json(state.metrics.snapshot())
+}
+
+async fn get_dashboard() -> impl axum::response::IntoResponse {
+    ([(CACHE_CONTROL, "no-store")], Html(DASHBOARD_HTML))
 }
 
 pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -132,6 +154,7 @@ pub async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error + Sen
         queue_wait_timeout_ms = config.queue_wait_timeout.as_millis() as u64,
         scheduler_aging_ms = config.scheduler_aging.as_millis() as u64,
         backend_url = %config.backend_url,
+        dashboard = config.dashboard,
         "gateway listening"
     );
 

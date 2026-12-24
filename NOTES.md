@@ -1,4 +1,4 @@
-# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 + Stage 4b + Stage 5a + Stage 5a.2 + Stage 5b — LLM Inference Gateway notes
+# Stage 1.5 + Stage 2 + Stage 2.5 + Stage 3 + Stage 3.5 + Stage 4b + Stage 5a + Stage 5a.2 + Stage 5b + Stage 7 — LLM Inference Gateway notes
 
 ## Structure
 
@@ -14,14 +14,18 @@ gateway/
                                 SlotPermit, CancelGuard, wait timeout, liveness and
                                 actor-exit/panic error logging
   src/metrics.rs                atomic counters/gauges, SlotOutcome, queue timeout and
-                                scheduler metrics, context rejections, JSON snapshot
+                                scheduler metrics, context rejections, configured
+                                limits, JSON snapshot
   src/proxy.rs                  body buffering/validation, OpenAI message handling
                                 (tool_calls, content arrays), token counting incl.
                                 tools, backend context cap, max_tokens rewriting,
                                 forwarding, streaming header/idle timeouts, buffered
                                 non-streaming total deadline/response cap, usage
                                 parsing, upstream status classification, errors
-  src/lib.rs                    AppState, router, serve(), honest /healthz
+  src/lib.rs                    AppState, router, serve(), honest /healthz,
+                                conditional GET /dashboard
+  src/dashboard.html            Stage 7 static live dashboard (dependency-free
+                                HTML/CSS/JS embedded with include_str!)
   src/main.rs                   gateway binary
   tests/acceptance.rs           integration tests against the real routers
 mock-backend/
@@ -61,6 +65,8 @@ bench/
                                 run, artifacts; never restarts/reconfigures Ollama
   summarize-ollama.ps1          builds bench/results/SUMMARY-ollama.md from raw
                                 Stage 5b runs (empty content, oversize outcomes)
+  demo.ps1                      Stage 7 simulator + DASHBOARD=1 gateway launcher
+                                (free ports, logs, clean shutdown; no Ollama)
   results/SUMMARY-sim.md        committed Stage 5a simulator benchmark summary
   results/SUMMARY-aging.md      committed Stage 5a.2 aging sweep summary
   results/SUMMARY-ollama.md     committed Stage 5b Ollama benchmark summary
@@ -81,6 +87,7 @@ cargo run -p gateway
 cargo run -p loadgen -- --url http://127.0.0.1:9000/v1/chat/completions `
   --rate 1 --duration 10 --seed 1 --out run1
 cargo test --workspace
+powershell -ExecutionPolicy Bypass -File bench/demo.ps1
 powershell -ExecutionPolicy Bypass -File bench/run-sim.ps1
 powershell -ExecutionPolicy Bypass -File bench/summarize-sim.ps1
 powershell -ExecutionPolicy Bypass -File bench/run-sim.ps1 -Modes hybrid-aging-0,hybrid-aging-2000,hybrid-aging-15000,hybrid-aging-600000 -Rates 0.4822,0.6268
@@ -97,7 +104,8 @@ Gateway env vars (defaults): `MAX_CONCURRENT=4`, `MAX_QUEUE=16`,
 `BACKEND_URL=http://127.0.0.1:9000`, `PORT=8080`, `HEADER_TIMEOUT_MS=30000`,
 `IDLE_TIMEOUT_MS=15000`, `QUEUE_WAIT_TIMEOUT_MS=10000`, `SCHEDULER_AGING_MS=2000`,
 `TOKEN_BUDGET=0`, `BACKEND_CONTEXT_TOKENS=0`, `BACKEND_PARALLEL` (optional,
-unset), `ALLOW_APPROX_TOKENIZER` (unset; only `1` opts in),
+unset), `ALLOW_APPROX_TOKENIZER` (unset; only `1` opts in), `DASHBOARD` (unset;
+only `1` enables the optional live dashboard),
 `DEFAULT_MAX_OUTPUT_TOKENS=1024`, `MAX_OUTPUT_TOKENS=2048`,
 `MAX_BODY_BYTES=1048576`, `NONSTREAM_TIMEOUT_MS=180000`,
 `MAX_RESPONSE_BYTES=8388608`, `TOKENIZER_PATH` (optional, unset),
@@ -140,6 +148,10 @@ Validation at startup:
   unset `TOKENIZER_PATH` keeps the previous warning and uses `ApproxCounter`.
   The policy is enforced both in `Config::from_lookup` and in `build_state`
   (defense in depth for directly constructed `Config` values).
+- `DASHBOARD` enables `GET /dashboard` only when its trimmed value is exactly
+  `1`; every other value leaves it disabled (default). The dashboard is opt-in
+  because its demo buttons can send requests through the gateway; when disabled
+  the route is not registered and returns 404.
 
 Mock-backend env vars (defaults): `PORT=9000`, `TOKEN_DELAY_MS=50`,
 `TOKEN_COUNT=5`, `SIM_PARALLEL=0`, `SIM_DECODE_TPS=76.6,58.9,39.48,38.44`,
@@ -187,6 +199,9 @@ Endpoints:
   {"status":"unavailable","reason":"scheduler_stopped"}` once the actor has
   stopped or panicked.
 - `GET /metrics` — JSON snapshot with the fields listed under Metrics below.
+- `GET /dashboard` — optional static live dashboard, served only when
+  `DASHBOARD=1` (404 otherwise); no API requests are required to load it beyond
+  the embedded HTML, and its script polls `/metrics` once per second.
 - Mock `GET /stats` — `{"current":0,"max_observed":0,"kv_used":0,"kv_peak":0,"kv_failures":0}`
   (`current`/`max_observed` are live and high-water active requests; the KV
   fields are described under Stage 5a).
@@ -765,6 +780,73 @@ longer requests. An exact tokenizer keeps admission counts trustworthy;
   per-class latency, goodput, and gateway counter tables are in
   `bench/results/SUMMARY-ollama.md`.
 
+## Stage 7 — optional live dashboard
+
+- **Scope:** Stage 7 moves the UI out of non-goals by adding a small built-in
+  live dashboard. It is one static file, `gateway/src/dashboard.html`, embedded
+  into the gateway binary with `include_str!`. It uses plain HTML/CSS/JS with
+  inline SVG, no JS framework, no build step, and no new crates.
+- **Opt-in route:** `DASHBOARD=1` (trimmed exact `1`; default off) registers
+  `GET /dashboard`. When disabled the route is absent and returns 404. The
+  enabled route returns the static page as `text/html; charset=utf-8` with
+  `Cache-Control: no-store`; no per-request state is injected into the HTML.
+  WHY gated: the page can send requests through the gateway, so serving it is
+  an explicit operator opt-in.
+- **Polling and display:** the page fetches `GET /metrics` immediately and then
+  once per second (`setInterval`), skipping a poll only if the previous one is
+  still in flight or times out. It draws usage bars for slots
+  (`in_flight / MAX_CONCURRENT`), queue (`queued / MAX_QUEUE`), and tokens
+  (`tokens_reserved / TOKEN_BUDGET`; shown as disabled when the budget is 0),
+  plus the configured `BACKEND_CONTEXT_TOKENS` cap. It shows counters for all
+  four slot outcomes (`completed_total`, `cancelled_total`,
+  `upstream_error_total`, `timeout_total`), all rejection counters
+  (`rejected_total` queue full 429, `queue_timeout_total` 503,
+  `oversize_rejected_total` 413, `context_rejected_total` 413), scheduler
+  counters (`skipped_ahead_total`, `aged_barrier_total`), and average/max
+  admission wait. A small inline SVG line chart plots `in_flight` and `queued`
+  over the last 60 seconds from samples held in the page tab; history resets on
+  reload and is not stored server-side.
+- **Configured limits in `/metrics`:** `Metrics::with_limits` stores
+  `max_concurrent`, `max_queue`, `token_budget`, and `backend_context_tokens`
+  immutably at router build time. Every `/metrics` snapshot includes them as
+  top-level fields alongside the gauges (`max_concurrent`, `max_queue`,
+  `token_budget`, `backend_context_tokens`), so the dashboard needs only one
+  polling endpoint. `tokens_available` remains `token_budget - tokens_reserved`
+  for active budgets and 0 when token limiting is disabled.
+- **Demo buttons:** `10 small`, `3 large`, and `1 oversize` each send a
+  concurrent batch to `POST /v1/chat/completions` with `stream: true`. Prompts
+  are generated client-side from three-letter filler words so each word is four
+  characters including its separator and the gateway's approximate counter
+  yields the intended prompt-token count: small = 64 prompt words / 48
+  `max_tokens` (116-token reservation with 4-token message overhead), large =
+  1600 words / 80 `max_tokens` (1684 reservation), oversize = 5000 words / 80
+  `max_tokens` (5084 reservation). Each response row lists the request name,
+  HTTP status, error code, and elapsed time. A successful 2xx response shows
+  `none`; non-2xx JSON error bodies expose `error.code` (for example
+  `queue_full`, `context_exceeded`), other non-2xx responses fall back to
+  `http_<status>`, network failures show `network_error`, and a body read
+  failure after 200 headers shows `stream_error`. Successful response bodies are
+  drained to EOF so the slot and token reservation are released only after the
+  stream actually finishes.
+- **Demo launcher (`bench/demo.ps1`):** builds release `mock-backend` and
+  `gateway` unless `-SkipBuild`, picks free loopback ports, starts the mock in
+  calibrated simulator mode, starts the gateway with `DASHBOARD=1`, waits for
+  `/stats`, `/healthz`, and `/dashboard`, prints the dashboard URL, and stops
+  both processes in `finally`. It runs until Ctrl+C, or for `-RunSeconds N` for
+  automated smoke checks. Logs go to `bench/results/raw/demo/` (git-ignored).
+  Defaults: mock `SIM_PARALLEL=4`, `KV_POOL_TOKENS=8192`; gateway
+  `MAX_CONCURRENT=2`, `MAX_QUEUE=3`, `TOKEN_BUDGET=4096`,
+  `BACKEND_CONTEXT_TOKENS=2048`, `ALLOW_APPROX_TOKENIZER=1`,
+  `QUEUE_WAIT_TIMEOUT_MS=30000`, `SCHEDULER_AGING_MS=2000`. No Ollama server is
+  needed. Under these limits the oversize request is rejected immediately with
+  413 `context_exceeded`, a 10-small batch fills the 2 slots and 3 queue spots
+  (with browsers that cap HTTP/1.1 connections per origin at six, at least one
+  request gets 429 `queue_full` before the remaining browser-queued requests
+  arrive), and three large requests contend for both the 2 slots and the
+  4096-token budget (two reservations total 3368; the third does not fit until
+  one finishes). Exact counts vary with request timing, browser connection
+  limits, and overlapping button clicks.
+
 ## Metrics (`GET /metrics`)
 
 Existing Stage 1.5 fields: `in_flight`, `queued`, `rejected_total`,
@@ -816,6 +898,14 @@ Stage 4b addition:
   reservation exceeding `BACKEND_CONTEXT_TOKENS`, checked before admission.
   Separate from `oversize_rejected_total` (body/request too large) and
   `rejected_total` (429 queue full); it is not a slot outcome.
+
+Stage 7 additions:
+
+- `max_concurrent`, `max_queue`, `token_budget`, `backend_context_tokens`:
+  configured limits copied into every snapshot for the dashboard's usage bars
+  and context-cap display. `token_budget` equals the configured
+  `TOKEN_BUDGET` (0 disables token limiting); the other fields equal their
+  same-named settings. These are immutable configuration values, not counters.
 
 Metrics semantics notes:
 
@@ -1086,8 +1176,18 @@ keep the default `allow_approx_tokenizer: false`:
 41. Non-streaming client disconnect: aborting the client while the JSON body is
     still buffering cancels the mock request promptly, counts
     `cancelled_total`, releases the slot, and leaves it immediately reusable.
+42. Dashboard opt-in route: with the default `dashboard: false` settings,
+    `GET /dashboard` returns 404; with `dashboard: true` it returns 200
+    `text/html`, the embedded page includes the chart and the `10 small`,
+    `3 large`, and `1 oversize` buttons, and its script polls `/metrics`.
+43. Configured limits in `/metrics`: the default initial snapshot reports
+    `max_concurrent=2`, `max_queue=3`, `token_budget=0`,
+    `backend_context_tokens=0`; a gateway configured with 2/5/4096/2048 reports
+    those exact limit fields while `tokens_reserved=0` and
+    `tokens_available=4096`.
 
 Gateway unit tests additionally cover config defaults/overrides/validation
+(including `DASHBOARD` defaulting off and enabling only for trimmed `1`),
 (including `QUEUE_WAIT_TIMEOUT_MS` and `SCHEDULER_AGING_MS`, including `0` and
 invalid values; `BACKEND_CONTEXT_TOKENS` and `BACKEND_PARALLEL` validation,
 including a context cap above `TOKEN_BUDGET`, equality, and context cap with
@@ -1248,6 +1348,16 @@ extraction.
 - **Queued/waiting disconnect detection:** relies on hyper dropping the handler
   future when the client connection closes while the handler awaits admission.
   Exercised by aborting reqwest tasks over HTTP/1.1.
+- **Stage 7 dashboard scope/limitations:** the built-in UI is a single static
+  page served only with `DASHBOARD=1`; it has no authentication, authorization,
+  persistence, or JS framework/build step, and should be treated as a local
+  operator demo rather than a production console. The 60-second chart history
+  lives only in the open browser tab (resets on reload; no server-side history),
+  and `/metrics` itself remains a point-in-time snapshot. The demo buttons use
+  fixed request sizes and `ALLOW_APPROX_TOKENIZER=1` defaults tailored to
+  `bench/demo.ps1`; exact rejection counts depend on timing and the browser's
+  per-origin connection limit. Demo request rows are client-side only and are
+  lost on reload.
 - **Metrics snapshots:** counters are independent atomics; a snapshot is
   point-in-time, not a cross-counter transaction. Tests poll `/metrics` until
   the expected settled state before asserting sums.

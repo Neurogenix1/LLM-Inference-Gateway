@@ -68,6 +68,9 @@ pub struct Config {
     pub max_response_bytes: usize,
     pub tokenizer_path: Option<String>,
     pub per_message_overhead: usize,
+    /// Serve the optional embedded live dashboard at `GET /dashboard`.
+    /// Off by default because the page can send requests through the gateway.
+    pub dashboard: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +187,10 @@ impl Config {
 
         let allow_approx_tokenizer =
             lookup("ALLOW_APPROX_TOKENIZER").is_some_and(|value| value.trim() == "1");
+        // Opt-in only for the exact value "1", matching the tokenizer opt-in
+        // convention. The dashboard is off by default because it can submit
+        // requests through the gateway.
+        let dashboard = lookup("DASHBOARD").is_some_and(|value| value.trim() == "1");
 
         let default_max_output_tokens: usize =
             parse_number(&lookup, "DEFAULT_MAX_OUTPUT_TOKENS", DEFAULT_OUTPUT_TOKENS)?;
@@ -246,6 +253,7 @@ impl Config {
             max_response_bytes,
             tokenizer_path,
             per_message_overhead,
+            dashboard,
         };
         config.validate_tokenizer_policy()?;
         Ok(config)
@@ -378,6 +386,7 @@ mod tests {
         assert_eq!(config.max_response_bytes, 8 * 1024 * 1024);
         assert_eq!(config.tokenizer_path, None);
         assert_eq!(config.per_message_overhead, DEFAULT_PER_MESSAGE_OVERHEAD);
+        assert!(!config.dashboard);
     }
 
     #[test]
@@ -402,6 +411,7 @@ mod tests {
             ("MAX_RESPONSE_BYTES", "4096"),
             ("TOKENIZER_PATH", "  C:\\models\\tokenizer.json  "),
             ("PER_MESSAGE_OVERHEAD", "0"),
+            ("DASHBOARD", "1"),
         ])
         .expect("overrides should be valid");
 
@@ -431,6 +441,19 @@ mod tests {
             Some("C:\\models\\tokenizer.json")
         );
         assert_eq!(config.per_message_overhead, 0);
+        assert!(config.dashboard);
+    }
+
+    #[test]
+    fn dashboard_is_opt_in_only_for_exact_one() {
+        for value in ["", "0", "true", "yes", "on"] {
+            let config = config_from(&[("DASHBOARD", value)])
+                .expect("non-enabling DASHBOARD values should still parse");
+            assert!(!config.dashboard, "DASHBOARD={value:?} must stay disabled");
+        }
+        let enabled = config_from(&[("DASHBOARD", " 1 ")])
+            .expect("trimmed exact 1 should enable the dashboard");
+        assert!(enabled.dashboard);
     }
 
     #[test]

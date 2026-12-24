@@ -99,6 +99,7 @@ struct GatewaySettings {
     max_response_bytes: usize,
     tokenizer_path: Option<String>,
     per_message_overhead: usize,
+    dashboard: bool,
 }
 
 impl Default for GatewaySettings {
@@ -124,6 +125,7 @@ impl Default for GatewaySettings {
             max_response_bytes: 8 * 1024 * 1024,
             tokenizer_path: None,
             per_message_overhead: 4,
+            dashboard: false,
         }
     }
 }
@@ -172,6 +174,7 @@ async fn spawn_gateway_with_settings(
         max_response_bytes: settings.max_response_bytes,
         tokenizer_path: settings.tokenizer_path,
         per_message_overhead: settings.per_message_overhead,
+        dashboard: settings.dashboard,
     };
     let app = gateway::router(config).expect("build gateway router");
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -619,9 +622,100 @@ async fn healthz_and_metrics_start_in_a_clean_state() {
             "prompt_estimate_error_sum": 0,
             "prompt_estimate_error_abs_sum": 0,
             "reservation_waste_total": 0,
-            "usage_missing_total": 0
+            "usage_missing_total": 0,
+            "max_concurrent": 2,
+            "max_queue": 3,
+            "token_budget": 0,
+            "backend_context_tokens": 0
         })
     );
+}
+
+#[tokio::test]
+async fn dashboard_is_404_when_disabled_and_200_when_enabled() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let client = Client::new();
+
+    let disabled = spawn_gateway(mock.addr, 2, 3).await;
+    let response = client
+        .get(disabled.url("/dashboard"))
+        .send()
+        .await
+        .expect("disabled dashboard request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let enabled = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            dashboard: true,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let response = client
+        .get(enabled.url("/dashboard"))
+        .send()
+        .await
+        .expect("enabled dashboard request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .expect("dashboard content-type")
+        .to_str()
+        .expect("ASCII content-type");
+    assert!(
+        content_type.starts_with("text/html"),
+        "unexpected dashboard content-type: {content_type}"
+    );
+    let body = response.text().await.expect("dashboard HTML body");
+    assert!(body.contains("<!doctype html>"), "missing doctype");
+    assert!(
+        body.contains("id=\"history-chart\""),
+        "missing history chart"
+    );
+    assert!(
+        body.contains(">10 small</button>"),
+        "missing 10 small button"
+    );
+    assert!(body.contains(">3 large</button>"), "missing 3 large button");
+    assert!(
+        body.contains(">1 oversize</button>"),
+        "missing 1 oversize button"
+    );
+    assert!(
+        body.contains("fetch(\"/metrics\""),
+        "dashboard must poll /metrics"
+    );
+}
+
+#[tokio::test]
+async fn metrics_reports_configured_limits() {
+    let mock = spawn_mock(MockConfig::default()).await;
+    let gateway = spawn_gateway_with_settings(
+        mock.addr,
+        GatewaySettings {
+            max_concurrent: 2,
+            max_queue: 5,
+            token_budget: 4096,
+            backend_context_tokens: 2048,
+            allow_approx_tokenizer: true,
+            dashboard: true,
+            ..GatewaySettings::default()
+        },
+    )
+    .await;
+    let client = Client::new();
+
+    let metrics = get_json(&client, &gateway.url("/metrics")).await;
+    assert_eq!(metrics["max_concurrent"], 2);
+    assert_eq!(metrics["max_queue"], 5);
+    assert_eq!(metrics["token_budget"], 4096);
+    assert_eq!(metrics["backend_context_tokens"], 2048);
+    assert_eq!(metrics["tokens_reserved"], 0);
+    assert_eq!(metrics["tokens_available"], 4096);
+    assert_eq!(metrics["in_flight"], 0);
+    assert_eq!(metrics["queued"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

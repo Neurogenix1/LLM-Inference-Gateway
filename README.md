@@ -3,7 +3,8 @@
 A Rust workspace that implements an OpenAI-compatible `/v1/chat/completions`
 gateway for a single LLM inference backend. It pairs the gateway with a mock
 backend (including a calibrated simulator), an open-loop load generator,
-benchmark runners, and a standalone Ollama probe.
+benchmark runners, a standalone Ollama probe, and an optional built-in live
+dashboard (plain embedded HTML/JS, enabled with `DASHBOARD=1`).
 
 ## Problem
 
@@ -32,11 +33,13 @@ flowchart LR
     client["OpenAI-compatible client"]
     loadgen["loadgen<br/>open-loop Poisson benchmark client"]
     probe["tools/probe<br/>standalone Ollama research CLI"]
+    operator["Operator browser<br/>(when DASHBOARD=1)"]
 
     subgraph gateway["gateway"]
         proxy["proxy<br/>buffer + validate request<br/>count tokens + context cap<br/>rewrite max_tokens<br/>stream or buffer response"]
         sched["limiter actor<br/>pure scheduler core<br/>slots + token budget<br/>skip-ahead + aging barrier"]
         obs["/metrics + /healthz"]
+        dash["/dashboard<br/>embedded static live dashboard"]
     end
 
     mock["mock-backend<br/>fixed-delay mock or calibrated simulator"]
@@ -44,6 +47,9 @@ flowchart LR
 
     client -->|"POST /v1/chat/completions"| proxy
     loadgen -->|"gateway mode"| proxy
+    operator -->|"GET /dashboard + poll /metrics"| dash
+    operator -->|"demo batch POST /v1/chat/completions"| proxy
+    dash -->|"poll /metrics"| obs
     proxy -->|"acquire reservation / release"| sched
     proxy -->|"forward request + stream response"| mock
     proxy -->|"forward request + stream response"| real
@@ -61,7 +67,8 @@ Key components:
   OpenAI message content, counts prompt tokens, applies `BACKEND_CONTEXT_TOKENS`
   and `TOKEN_BUDGET`, pins the forwarded `max_tokens`, acquires capacity from the
   scheduler, and forwards streaming or buffered responses while parsing usage
-  and recording metrics.
+  and recording metrics. When `DASHBOARD=1` it also serves the embedded static
+  `/dashboard` page; otherwise that route is absent (404).
 - **`mock-backend/`** — a fault-injectable mock with a fixed-delay mode and a
   calibrated simulator enabled by `SIM_PARALLEL > 0`. The simulator models slots,
   prefill/decode timing, and a shared KV pool with no preemption.
@@ -69,7 +76,8 @@ Key components:
   and oversize request classes. It records success, explicit rejection, failure,
   TTFT, total latency, usage, and empty visible content.
 - **`bench/`** — PowerShell runners and summary generators for the simulator,
-  aging sweep, and Ollama benchmark.
+  aging sweep, and Ollama benchmark, plus `demo.ps1` to launch the simulator and
+  dashboard-enabled gateway without Ollama.
 - **`tools/probe/`** — a standalone Python CLI for measuring a real Ollama
   server's streaming, usage, concurrency, context, and compatibility behavior.
   It is not part of the gateway runtime. See
@@ -109,8 +117,18 @@ Key components:
   usage and consistent scheduler outcomes.
 - **Honest observability.** `/metrics` exposes gauges and counters for in-flight
   work, queueing, reservations, outcomes, rejections, timeouts, upstream errors,
-  scheduler skip-ahead/barriers, and missing usage. `/healthz` reports `503`
-  when the scheduler actor is no longer alive.
+  scheduler skip-ahead/barriers, and missing usage, plus the configured limits
+  (`max_concurrent`, `max_queue`, `token_budget`, `backend_context_tokens`) so
+  clients can draw usage bars. `/healthz` reports `503` when the scheduler actor
+  is no longer alive.
+- **Opt-in live dashboard without a build step.** `DASHBOARD=1` enables
+  `GET /dashboard`, a single static HTML file embedded with `include_str!` and
+  built with inline CSS/JS and an inline SVG chart (no JS framework, build step,
+  or new crates). It polls `/metrics` once per second, shows slot/queue/token
+  bars, outcome and rejection counters, scheduler counters, a 60-second
+  `in_flight`/`queued` chart, and demo buttons that submit small, large, and
+  oversize batches. It is off by default (404) because the demo buttons can send
+  requests through the gateway.
 - **Separate research tooling.** `tools/probe` stays outside the gateway so real
   backend measurements are independent of the system being evaluated.
 
@@ -118,10 +136,11 @@ Key components:
 
 ```text
 Cargo.toml                 Cargo workspace: gateway, mock-backend, loadgen
-gateway/                   OpenAI-compatible proxy, limiter, scheduler, metrics
+gateway/                   OpenAI-compatible proxy, limiter, scheduler, metrics,
+                           optional embedded dashboard (src/dashboard.html)
 mock-backend/              fixed-delay mock and calibrated simulator
 loadgen/                   open-loop benchmark client and summaries
-bench/                     benchmark runners and committed summary outputs
+bench/                     benchmark runners, demo.ps1 live launcher, summaries
 docs/                      real-backend findings and recommended profile
 tools/probe/               standalone Ollama probe CLI
 NOTES.md                   detailed design, invariants, and recorded measurements
@@ -181,8 +200,58 @@ $env:TOKENIZER_PATH = "C:\path\to\tokenizer.json"
 cargo run -p gateway
 ```
 
-See [`NOTES.md`](NOTES.md) for all environment variables, validation rules, and
-the real-backend recommended profile in
+### Live dashboard
+
+`bench/demo.ps1` builds release binaries, starts the calibrated simulator mock
+on a free loopback port, and starts the gateway with `DASHBOARD=1`, the
+approximate tokenizer opt-in, and demo-friendly limits. No Ollama server or
+tokenizer file is required. It prints the dashboard URL and keeps both services
+running until Ctrl+C (or stops them after `-RunSeconds`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File bench/demo.ps1
+```
+
+Open the printed `http://127.0.0.1:<port>/dashboard` URL. The page polls
+`GET /metrics` once per second and shows slot, queue, and token usage bars,
+outcome/rejection counters, `skipped_ahead_total`/`aged_barrier_total`, and an
+inline SVG chart of `in_flight` and `queued` over the last 60 seconds. Its demo
+buttons send `10 small`, `3 large`, or `1 oversize` requests to
+`POST /v1/chat/completions` and list each response status and error code. With
+the script defaults (`MAX_CONCURRENT=2`, `MAX_QUEUE=3`, `TOKEN_BUDGET=4096`,
+`BACKEND_CONTEXT_TOKENS=2048`), the oversize request returns `413
+context_exceeded`, the small batch fills slots/queue and can return `429
+queue_full`, and the large batch contends for slots and token budget. Pass
+`-SkipBuild`, `-RunSeconds N`, `-MockPort`, or `-GatewayPort` as needed; logs
+are written under the git-ignored `bench/results/raw/demo/`.
+
+To run the dashboard manually, start the simulator mock in one terminal and
+enable the gateway opt-in in another (`DASHBOARD` is off by default, and
+`GET /dashboard` returns 404 unless its trimmed value is exactly `1`):
+
+```powershell
+# Terminal 1: calibrated simulator mock on port 9000
+$env:SIM_PARALLEL = "4"
+$env:KV_POOL_TOKENS = "8192"
+cargo run -p mock-backend
+```
+
+```powershell
+# Terminal 2: gateway on port 8080 with the dashboard enabled
+$env:BACKEND_URL = "http://127.0.0.1:9000"
+$env:DASHBOARD = "1"
+$env:ALLOW_APPROX_TOKENIZER = "1"
+$env:MAX_CONCURRENT = "2"
+$env:MAX_QUEUE = "3"
+$env:TOKEN_BUDGET = "4096"
+$env:BACKEND_CONTEXT_TOKENS = "2048"
+cargo run -p gateway
+```
+
+Then open `http://127.0.0.1:8080/dashboard`. The dashboard is a single embedded
+HTML file (no JS framework or build step), and its 60-second chart history lives
+only in the open browser tab. See [`NOTES.md`](NOTES.md) for all environment
+variables, validation rules, and the real-backend recommended profile in
 [`docs/real-backend-findings.md`](docs/real-backend-findings.md).
 
 ### Load generator
@@ -391,6 +460,14 @@ improvement is claimed from these runs, and the samples are small.
   `image_url`) are rejected rather than processed. Scheduling is for one backend
   and does not model per-tenant fairness, prefix-cache hits, or reservation-aware
   backfill.
+- **Dashboard scope.** The live dashboard is now included as a small opt-in
+  built-in UI, not a production console: it has no authentication,
+  authorization, persistence, framework, or build step. `GET /dashboard` is
+  served only when `DASHBOARD=1` (404 by default) because its demo buttons can
+  send requests through the gateway. Its 60-second chart history is tab-local
+  and resets on reload, and demo request rows are client-side only. The fixed
+  demo sizes target the defaults in `bench/demo.ps1`; exact counts vary with
+  timing and the browser's per-origin connection limit.
 
 ## Future work
 

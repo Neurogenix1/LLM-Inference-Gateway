@@ -1,0 +1,1436 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gateway dashboard</title>
+  <link rel="icon" href="data:,">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f2f5fa;
+      --bg-accent: #e3ecfb;
+      --panel: #ffffff;
+      --panel-soft: #f7f9fc;
+      --border: #dce3ee;
+      --text: #172033;
+      --muted: #62708a;
+      --faint: #8794aa;
+      --accent: #2563eb;
+      --accent-soft: #dbeafe;
+      --teal: #0f9d76;
+      --teal-soft: #d1fae5;
+      --amber: #d97706;
+      --amber-soft: #fef3c7;
+      --red: #dc2626;
+      --red-soft: #fee2e2;
+      --shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+      --radius: 14px;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #08101f;
+        --bg-accent: #0d1830;
+        --panel: #101a2f;
+        --panel-soft: #0c1527;
+        --border: #22304b;
+        --text: #e7edf9;
+        --muted: #9aa9c3;
+        --faint: #71809d;
+        --accent: #60a5fa;
+        --accent-soft: #1e3a5f;
+        --teal: #34d399;
+        --teal-soft: #123c33;
+        --amber: #fbbf24;
+        --amber-soft: #46330f;
+        --red: #f87171;
+        --red-soft: #4a1d1d;
+        --shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      min-height: 100%;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: var(--sans);
+      color: var(--text);
+      background:
+        radial-gradient(1100px 520px at 10% -10%, var(--bg-accent), transparent 65%),
+        var(--bg);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.92em;
+      padding: 1px 5px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--panel-soft);
+      white-space: nowrap;
+    }
+
+    .page {
+      width: min(1240px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 22px 0 36px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 20px;
+      flex-wrap: wrap;
+      padding: 6px 0 18px;
+    }
+
+    .eyebrow {
+      margin: 0 0 4px;
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 750;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    h1 {
+      margin: 0 0 6px;
+      font-size: clamp(26px, 3vw, 34px);
+      line-height: 1.1;
+      letter-spacing: -0.03em;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 16px;
+      line-height: 1.25;
+      letter-spacing: -0.01em;
+    }
+
+    .subtitle {
+      margin: 0;
+      max-width: 720px;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+
+    .status-area {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 5px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--panel);
+      box-shadow: var(--shadow);
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 650;
+    }
+
+    .pill .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--faint);
+      flex: none;
+    }
+
+    .pill.live {
+      border-color: var(--teal);
+      color: var(--teal);
+    }
+
+    .pill.live .dot {
+      background: var(--teal);
+      box-shadow: 0 0 0 4px var(--teal-soft);
+    }
+
+    .pill.error {
+      border-color: var(--red);
+      color: var(--red);
+    }
+
+    .pill.error .dot {
+      background: var(--red);
+      box-shadow: 0 0 0 4px var(--red-soft);
+    }
+
+    .last-updated {
+      color: var(--faint);
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      align-items: start;
+      gap: 16px;
+    }
+
+    .card {
+      min-width: 0;
+      padding: 18px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--panel);
+      box-shadow: var(--shadow);
+    }
+
+    .usage-card {
+      grid-column: 1 / -1;
+    }
+
+    .chart-card {
+      grid-column: span 7;
+    }
+
+    .demo-card {
+      grid-column: span 5;
+    }
+
+    .stat-card {
+      grid-column: span 4;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .card-sub {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 9px;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--panel-soft);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    .usage-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+      margin-top: 16px;
+    }
+
+    .usage-item {
+      min-width: 0;
+    }
+
+    .usage-top,
+    .usage-foot {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .usage-top {
+      margin-bottom: 7px;
+    }
+
+    .usage-name {
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 650;
+    }
+
+    .usage-value {
+      font-family: var(--mono);
+      font-size: 14px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .usage-foot {
+      margin-top: 6px;
+      color: var(--faint);
+      font-size: 11px;
+    }
+
+    .usage-foot span:first-child {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .usage-pct {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .bar {
+      height: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      background: var(--panel-soft);
+    }
+
+    .bar-fill {
+      width: 0;
+      height: 100%;
+      border-radius: inherit;
+      transition: width 220ms ease;
+    }
+
+    .bar-fill.slots {
+      background: linear-gradient(90deg, #2563eb, #60a5fa);
+    }
+
+    .bar-fill.queue {
+      background: linear-gradient(90deg, #d97706, #fbbf24);
+    }
+
+    .bar-fill.tokens {
+      background: linear-gradient(90deg, #0f9d76, #34d399);
+    }
+
+    .bar-fill.is-disabled {
+      opacity: 0.25;
+    }
+
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .legend strong {
+      color: var(--text);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .swatch {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      flex: none;
+    }
+
+    .swatch.inflight {
+      background: #2563eb;
+    }
+
+    .swatch.queued {
+      background: #d97706;
+    }
+
+    .chart-wrap {
+      margin-top: 8px;
+    }
+
+    #history-chart {
+      display: block;
+      width: 100%;
+      height: auto;
+      overflow: visible;
+    }
+
+    .chart-grid {
+      stroke: var(--border);
+      stroke-width: 1;
+    }
+
+    .chart-axis {
+      fill: var(--faint);
+      font-family: var(--mono);
+      font-size: 10px;
+    }
+
+    .chart-line {
+      fill: none;
+      stroke-width: 2.5;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .chart-line.inflight {
+      stroke: #2563eb;
+    }
+
+    .chart-line.queued {
+      stroke: #d97706;
+    }
+
+    .chart-dot.inflight {
+      fill: #2563eb;
+    }
+
+    .chart-dot.queued {
+      fill: #d97706;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .stat {
+      min-width: 0;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--panel-soft);
+    }
+
+    .stat-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 650;
+    }
+
+    .stat-value {
+      display: block;
+      margin: 4px 0 3px;
+      font-family: var(--mono);
+      font-size: 22px;
+      line-height: 1.1;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stat code {
+      display: block;
+      max-width: 100%;
+      overflow: hidden;
+      padding: 0;
+      border-color: transparent;
+      background: transparent;
+      color: var(--faint);
+      font-size: 9.5px;
+      text-overflow: ellipsis;
+    }
+
+    .http-code {
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--red-soft);
+      color: var(--red);
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.5;
+    }
+
+    .demo-buttons {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 14px;
+    }
+
+    .btn {
+      appearance: none;
+      padding: 8px 13px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      background: var(--panel-soft);
+      color: var(--text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: border-color 120ms ease, transform 80ms ease, background 120ms ease;
+    }
+
+    .btn:hover {
+      border-color: var(--accent);
+    }
+
+    .btn:active {
+      transform: translateY(1px);
+    }
+
+    .btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .btn-primary {
+      border-color: #2563eb;
+      background: #2563eb;
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      border-color: #1d4ed8;
+      background: #1d4ed8;
+    }
+
+    .btn-danger {
+      border-color: var(--red);
+      background: transparent;
+      color: var(--red);
+    }
+
+    .btn-ghost {
+      padding: 5px 9px;
+      border-color: transparent;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+    }
+
+    .btn-ghost:hover {
+      border-color: var(--border);
+    }
+
+    .demo-note {
+      margin: 9px 0 0;
+      color: var(--faint);
+      font-size: 11px;
+    }
+
+    .results-head,
+    .result-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 52px minmax(0, 1.35fr) 58px;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .results-head {
+      margin-top: 14px;
+      padding: 0 2px 6px;
+      border-bottom: 1px solid var(--border);
+      color: var(--faint);
+      font-size: 9.5px;
+      font-weight: 750;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .results-head span:nth-child(2) {
+      text-align: center;
+    }
+
+    .results-head span:last-child {
+      text-align: right;
+    }
+
+    .results {
+      max-height: 290px;
+      overflow-y: auto;
+    }
+
+    .empty {
+      margin: 16px 0 4px;
+      color: var(--faint);
+      font-size: 12px;
+      text-align: center;
+    }
+
+    .result-group {
+      padding: 9px 0 5px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .result-group:last-child {
+      border-bottom: 0;
+    }
+
+    .result-group-title {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+      color: var(--muted);
+      font-size: 10.5px;
+      font-weight: 750;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .result-group-title span:last-child {
+      color: var(--faint);
+      font-family: var(--mono);
+      font-weight: 500;
+      letter-spacing: 0;
+      text-transform: none;
+    }
+
+    .result-row {
+      padding: 3px 2px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+
+    .req-name {
+      overflow: hidden;
+      color: var(--text);
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      justify-content: center;
+      min-width: 36px;
+      padding: 1px 6px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--panel-soft);
+      color: var(--muted);
+      font-weight: 700;
+    }
+
+    .result-row[data-state="ok"] .status-badge {
+      border-color: var(--teal);
+      background: var(--teal-soft);
+      color: var(--teal);
+    }
+
+    .result-row[data-state="error"] .status-badge {
+      border-color: var(--red);
+      background: var(--red-soft);
+      color: var(--red);
+    }
+
+    .code-cell {
+      overflow-wrap: anywhere;
+      color: var(--muted);
+    }
+
+    .result-row[data-state="error"] .code-cell {
+      color: var(--red);
+      font-weight: 650;
+    }
+
+    .result-row[data-state="pending"] .status-badge,
+    .result-row[data-state="pending"] .code-cell {
+      color: var(--faint);
+    }
+
+    .time-cell {
+      color: var(--muted);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .foot {
+      margin-top: 14px;
+      color: var(--faint);
+      font-size: 11.5px;
+      text-align: center;
+    }
+
+    @media (max-width: 1050px) {
+      .chart-card,
+      .demo-card,
+      .stat-card {
+        grid-column: 1 / -1;
+      }
+    }
+
+    @media (max-width: 720px) {
+      .page {
+        width: min(100% - 20px, 1240px);
+        padding-top: 14px;
+      }
+
+      .usage-grid {
+        grid-template-columns: 1fr;
+        gap: 14px;
+      }
+
+      .card {
+        padding: 15px;
+      }
+
+      .status-area {
+        align-items: flex-start;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">Inference gateway</p>
+        <h1>Live dashboard</h1>
+        <p class="subtitle">
+          Polls <code>GET /metrics</code> every second, shows admission limits and outcomes,
+          and can send fixed demo batches to <code>POST /v1/chat/completions</code>.
+        </p>
+      </div>
+      <div class="status-area">
+        <span class="pill" id="poll-status">
+          <span class="dot"></span>
+          <span id="poll-status-text">Connecting&hellip;</span>
+        </span>
+        <span class="last-updated" id="last-updated">Waiting for first sample</span>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="card usage-card" aria-labelledby="usage-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="usage-heading">Capacity usage</h2>
+            <p class="card-sub">Current gauges against the configured limits reported by <code>/metrics</code>.</p>
+          </div>
+          <span class="chip" id="context-cap">Context cap: &mdash;</span>
+        </div>
+        <div class="usage-grid">
+          <div class="usage-item">
+            <div class="usage-top">
+              <span class="usage-name">Running slots</span>
+              <span class="usage-value" id="slots-value">&mdash;</span>
+            </div>
+            <div class="bar" id="slots-progress" role="progressbar" aria-label="Running slot usage" aria-valuemin="0" aria-valuemax="100">
+              <div class="bar-fill slots" id="slots-bar"></div>
+            </div>
+            <div class="usage-foot">
+              <span id="slots-note">in_flight / MAX_CONCURRENT</span>
+              <span class="usage-pct" id="slots-pct">&mdash;</span>
+            </div>
+          </div>
+          <div class="usage-item">
+            <div class="usage-top">
+              <span class="usage-name">Wait queue</span>
+              <span class="usage-value" id="queue-value">&mdash;</span>
+            </div>
+            <div class="bar" id="queue-progress" role="progressbar" aria-label="Wait queue usage" aria-valuemin="0" aria-valuemax="100">
+              <div class="bar-fill queue" id="queue-bar"></div>
+            </div>
+            <div class="usage-foot">
+              <span id="queue-note">queued / MAX_QUEUE</span>
+              <span class="usage-pct" id="queue-pct">&mdash;</span>
+            </div>
+          </div>
+          <div class="usage-item">
+            <div class="usage-top">
+              <span class="usage-name">Reserved tokens</span>
+              <span class="usage-value" id="tokens-value">&mdash;</span>
+            </div>
+            <div class="bar" id="tokens-progress" role="progressbar" aria-label="Token budget usage" aria-valuemin="0" aria-valuemax="100">
+              <div class="bar-fill tokens" id="tokens-bar"></div>
+            </div>
+            <div class="usage-foot">
+              <span id="tokens-note">reserved / TOKEN_BUDGET</span>
+              <span class="usage-pct" id="tokens-pct">&mdash;</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card chart-card" aria-labelledby="chart-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="chart-heading">In-flight and queued</h2>
+            <p class="card-sub">Samples from the last 60 seconds.</p>
+          </div>
+          <div class="legend" aria-hidden="true">
+            <span class="legend-item"><i class="swatch inflight"></i>in_flight <strong id="chart-inflight-now">&mdash;</strong></span>
+            <span class="legend-item"><i class="swatch queued"></i>queued <strong id="chart-queued-now">&mdash;</strong></span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <svg id="history-chart" viewBox="0 0 640 190" role="img" aria-label="Line chart of in_flight and queued over the last 60 seconds"></svg>
+        </div>
+      </section>
+
+      <section class="card demo-card" aria-labelledby="demo-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="demo-heading">Demo requests</h2>
+            <p class="card-sub">Each button sends a concurrent batch through this gateway.</p>
+          </div>
+          <button type="button" class="btn btn-ghost" id="clear-results">Clear</button>
+        </div>
+        <div class="demo-buttons">
+          <button type="button" class="btn btn-primary" data-demo="small">10 small</button>
+          <button type="button" class="btn" data-demo="large">3 large</button>
+          <button type="button" class="btn btn-danger" data-demo="oversize">1 oversize</button>
+        </div>
+        <p class="demo-note">
+          small: 64 prompt words / 48 max_tokens &middot; large: 1600 / 80 &middot; oversize: 5000 / 80.
+          These sizes target the defaults in <code>bench/demo.ps1</code>.
+        </p>
+        <div class="results-head" aria-hidden="true">
+          <span>Request</span>
+          <span>Status</span>
+          <span>Error code</span>
+          <span>Time</span>
+        </div>
+        <div class="results" id="demo-results" aria-live="polite">
+          <p class="empty">No demo requests yet. Click a button to send a batch.</p>
+        </div>
+      </section>
+
+      <section class="card stat-card" aria-labelledby="outcomes-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="outcomes-heading">Outcomes</h2>
+            <p class="card-sub">One terminal outcome per admitted slot release.</p>
+          </div>
+        </div>
+        <div class="stats-grid">
+          <div class="stat">
+            <span class="stat-label">Completed</span>
+            <strong class="stat-value" data-metric="completed_total">&mdash;</strong>
+            <code>completed_total</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Cancelled</span>
+            <strong class="stat-value" data-metric="cancelled_total">&mdash;</strong>
+            <code>cancelled_total</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Upstream error</span>
+            <strong class="stat-value" data-metric="upstream_error_total">&mdash;</strong>
+            <code>upstream_error_total</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Timeout</span>
+            <strong class="stat-value" data-metric="timeout_total">&mdash;</strong>
+            <code>timeout_total</code>
+          </div>
+        </div>
+      </section>
+
+      <section class="card stat-card" aria-labelledby="rejections-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="rejections-heading">Rejections</h2>
+            <p class="card-sub">Requests rejected before admission, by type.</p>
+          </div>
+        </div>
+        <div class="stats-grid">
+          <div class="stat">
+            <span class="stat-label">Queue full <span class="http-code">429</span></span>
+            <strong class="stat-value" data-metric="rejected_total">&mdash;</strong>
+            <code>rejected_total</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Queue wait timeout <span class="http-code">503</span></span>
+            <strong class="stat-value" data-metric="queue_timeout_total">&mdash;</strong>
+            <code>queue_timeout_total</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Oversize <span class="http-code">413</span></span>
+            <strong class="stat-value" data-metric="oversize_rejected_total">&mdash;</strong>
+            <code>oversize_rejected_total</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Context cap <span class="http-code">413</span></span>
+            <strong class="stat-value" data-metric="context_rejected_total">&mdash;</strong>
+            <code>context_rejected_total</code>
+          </div>
+        </div>
+      </section>
+
+      <section class="card stat-card" aria-labelledby="scheduler-heading">
+        <div class="card-head">
+          <div>
+            <h2 id="scheduler-heading">Scheduler</h2>
+            <p class="card-sub">Skip-ahead, aging barriers, and admission waits.</p>
+          </div>
+        </div>
+        <div class="stats-grid">
+          <div class="stat">
+            <span class="stat-label">Skipped ahead</span>
+            <strong class="stat-value" data-metric="skipped_ahead_total">&mdash;</strong>
+            <code>skipped_ahead_total</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Aged barriers</span>
+            <strong class="stat-value" data-metric="aged_barrier_total">&mdash;</strong>
+            <code>aged_barrier_total</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Avg admission wait</span>
+            <strong class="stat-value" id="metric-avg-admission-wait">&mdash;</strong>
+            <code>admission_wait_ms_sum / count</code>
+          </div>
+          <div class="stat">
+            <span class="stat-label">Max admission wait</span>
+            <strong class="stat-value" id="metric-admission-wait-max">&mdash;</strong>
+            <code>admission_wait_ms_max</code>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <p class="foot">Static page embedded in the gateway binary. Served only when <code>DASHBOARD=1</code>.</p>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const POLL_INTERVAL_MS = 1000;
+      const HISTORY_MS = 60000;
+      const MAX_HISTORY_POINTS = 75;
+      const SVG_NS = "http://www.w3.org/2000/svg";
+      const numberFormat = new Intl.NumberFormat();
+
+      const state = {
+        history: [],
+        limits: {
+          max_concurrent: 0,
+          max_queue: 0,
+          token_budget: 0,
+          backend_context_tokens: 0
+        },
+        pollInFlight: false,
+        batchSerial: 0
+      };
+
+      function byId(id) {
+        return document.getElementById(id);
+      }
+
+      function asNumber(value) {
+        return typeof value === "number" && Number.isFinite(value) ? value : 0;
+      }
+
+      function fmt(value) {
+        return typeof value === "number" && Number.isFinite(value) ? numberFormat.format(value) : "\u2014";
+      }
+
+      function setText(id, text) {
+        const element = byId(id);
+        if (element) {
+          element.textContent = text;
+        }
+      }
+
+      function setPollStatus(kind, detail) {
+        const pill = byId("poll-status");
+        const text = byId("poll-status-text");
+        pill.classList.toggle("live", kind === "live");
+        pill.classList.toggle("error", kind === "error");
+        if (kind === "live") {
+          text.textContent = "Live \u00b7 1 s poll";
+        } else if (kind === "error") {
+          text.textContent = "Metrics error";
+        } else {
+          text.textContent = "Connecting\u2026";
+        }
+        pill.title = detail || "";
+      }
+
+      function updateBar(prefix, value, limit, disabledNote, enabledNote) {
+        const percent = limit > 0 ? Math.min(100, (value / limit) * 100) : 0;
+        const bar = byId(prefix + "-bar");
+        const progress = byId(prefix + "-progress");
+        const valueElement = byId(prefix + "-value");
+        const pctElement = byId(prefix + "-pct");
+        const noteElement = byId(prefix + "-note");
+
+        bar.style.width = percent.toFixed(1) + "%";
+        bar.classList.toggle("is-disabled", limit <= 0);
+        if (progress) {
+          progress.setAttribute("aria-valuenow", String(Math.round(percent)));
+        }
+
+        if (limit > 0) {
+          valueElement.textContent = fmt(value) + " / " + fmt(limit);
+          pctElement.textContent = Math.round(percent) + "%";
+          noteElement.textContent = enabledNote || (fmt(value) + " / " + fmt(limit));
+        } else {
+          valueElement.textContent = fmt(value) + " / \u2014";
+          pctElement.textContent = "disabled";
+          noteElement.textContent = disabledNote;
+        }
+      }
+
+      function renderMetrics(data) {
+        const inFlight = asNumber(data.in_flight);
+        const queued = asNumber(data.queued);
+        const maxConcurrent = asNumber(data.max_concurrent);
+        const maxQueue = asNumber(data.max_queue);
+        const tokenBudget = asNumber(data.token_budget);
+        const contextTokens = asNumber(data.backend_context_tokens);
+        const tokensReserved = asNumber(data.tokens_reserved);
+        const tokensAvailable = asNumber(data.tokens_available);
+
+        state.limits = {
+          max_concurrent: maxConcurrent,
+          max_queue: maxQueue,
+          token_budget: tokenBudget,
+          backend_context_tokens: contextTokens
+        };
+
+        updateBar(
+          "slots",
+          inFlight,
+          maxConcurrent,
+          "MAX_CONCURRENT unavailable",
+          "in_flight / MAX_CONCURRENT"
+        );
+        updateBar(
+          "queue",
+          queued,
+          maxQueue,
+          "MAX_QUEUE=0 \u00b7 waiting disabled",
+          "queued / MAX_QUEUE"
+        );
+        updateBar(
+          "tokens",
+          tokensReserved,
+          tokenBudget,
+          "TOKEN_BUDGET=0 \u00b7 token limit disabled",
+          fmt(tokensAvailable) + " available"
+        );
+
+        setText(
+          "context-cap",
+          contextTokens > 0
+            ? "Context cap: " + fmt(contextTokens) + " tokens"
+            : "Context cap: disabled"
+        );
+
+        document.querySelectorAll("[data-metric]").forEach(function (element) {
+          const key = element.getAttribute("data-metric");
+          element.textContent = fmt(asNumber(data[key]));
+        });
+
+        const waitCount = asNumber(data.admission_wait_count);
+        const waitSum = asNumber(data.admission_wait_ms_sum);
+        setText(
+          "metric-avg-admission-wait",
+          waitCount > 0 ? fmt(Math.round(waitSum / waitCount)) + " ms" : "\u2014"
+        );
+        setText(
+          "metric-admission-wait-max",
+          fmt(asNumber(data.admission_wait_ms_max)) + " ms"
+        );
+
+        setText("chart-inflight-now", fmt(inFlight));
+        setText("chart-queued-now", fmt(queued));
+
+        const now = Date.now();
+        state.history.push({ t: now, inflight: inFlight, queued: queued });
+        const cutoff = now - HISTORY_MS;
+        while (state.history.length > 0 && state.history[0].t < cutoff) {
+          state.history.shift();
+        }
+        if (state.history.length > MAX_HISTORY_POINTS) {
+          state.history.splice(0, state.history.length - MAX_HISTORY_POINTS);
+        }
+        renderChart(now);
+      }
+
+      function svgNode(name, attributes, text) {
+        const element = document.createElementNS(SVG_NS, name);
+        if (attributes) {
+          Object.keys(attributes).forEach(function (key) {
+            const value = attributes[key];
+            if (value !== undefined && value !== null) {
+              element.setAttribute(key, String(value));
+            }
+          });
+        }
+        if (text !== undefined) {
+          element.textContent = text;
+        }
+        return element;
+      }
+
+      function renderChart(now) {
+        const svg = byId("history-chart");
+        if (!svg) {
+          return;
+        }
+
+        const width = 640;
+        const height = 190;
+        const left = 38;
+        const right = width - 12;
+        const top = 14;
+        const bottom = height - 30;
+        const plotWidth = right - left;
+        const plotHeight = bottom - top;
+        const points = state.history;
+
+        let peak = 0;
+        points.forEach(function (point) {
+          peak = Math.max(peak, point.inflight, point.queued);
+        });
+        const limitMax = Math.max(state.limits.max_concurrent, state.limits.max_queue);
+        const rawMax = Math.max(1, peak, limitMax);
+        const yMax = Math.max(2, Math.ceil(rawMax / 2) * 2);
+
+        function xFor(time) {
+          const fraction = (time - (now - HISTORY_MS)) / HISTORY_MS;
+          return left + plotWidth * Math.max(0, Math.min(1, fraction));
+        }
+
+        function yFor(value) {
+          const clamped = Math.max(0, Math.min(yMax, value));
+          return top + plotHeight * (1 - clamped / yMax);
+        }
+
+        const nodes = [];
+
+        [yMax, yMax / 2, 0].forEach(function (value) {
+          const y = yFor(value);
+          nodes.push(svgNode("line", {
+            x1: left,
+            x2: right,
+            y1: y,
+            y2: y,
+            "class": "chart-grid"
+          }));
+          nodes.push(svgNode("text", {
+            x: left - 8,
+            y: y + 3.5,
+            "text-anchor": "end",
+            "class": "chart-axis"
+          }, fmt(value)));
+        });
+
+        [
+          { fraction: 0, label: "-60s", anchor: "start" },
+          { fraction: 0.5, label: "-30s", anchor: "middle" },
+          { fraction: 1, label: "now", anchor: "end" }
+        ].forEach(function (tick) {
+          const x = left + plotWidth * tick.fraction;
+          nodes.push(svgNode("line", {
+            x1: x,
+            x2: x,
+            y1: top,
+            y2: bottom,
+            "class": "chart-grid",
+            "stroke-dasharray": tick.fraction === 0.5 ? "3 4" : undefined
+          }));
+          nodes.push(svgNode("text", {
+            x: x,
+            y: height - 8,
+            "text-anchor": tick.anchor,
+            "class": "chart-axis"
+          }, tick.label));
+        });
+
+        if (points.length === 0) {
+          nodes.push(svgNode("text", {
+            x: left + plotWidth / 2,
+            y: top + plotHeight / 2,
+            "text-anchor": "middle",
+            "class": "chart-axis"
+          }, "Waiting for metrics\u2026"));
+        }
+
+        function addSeries(key, radius) {
+          if (points.length === 0) {
+            return;
+          }
+          if (points.length > 1) {
+            const coords = points.map(function (point) {
+              return xFor(point.t).toFixed(2) + "," + yFor(point[key]).toFixed(2);
+            }).join(" ");
+            nodes.push(svgNode("polyline", {
+              points: coords,
+              "class": "chart-line " + key
+            }));
+          }
+          const last = points[points.length - 1];
+          nodes.push(svgNode("circle", {
+            cx: xFor(last.t).toFixed(2),
+            cy: yFor(last[key]).toFixed(2),
+            r: radius,
+            "class": "chart-dot " + key
+          }));
+        }
+
+        addSeries("inflight", 4);
+        addSeries("queued", 3.5);
+        svg.replaceChildren.apply(svg, nodes);
+      }
+
+      async function pollMetrics() {
+        if (state.pollInFlight) {
+          return;
+        }
+        state.pollInFlight = true;
+        const controller = new AbortController();
+        const abortTimer = setTimeout(function () {
+          controller.abort();
+        }, 4500);
+
+        try {
+          const response = await fetch("/metrics", {
+            cache: "no-store",
+            signal: controller.signal
+          });
+          if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+          }
+          const data = await response.json();
+          renderMetrics(data);
+          setPollStatus("live", "");
+          setText("last-updated", "Updated " + new Date().toLocaleTimeString());
+        } catch (error) {
+          const message = error && error.name === "AbortError"
+            ? "request timed out"
+            : (error && error.message ? error.message : String(error));
+          setPollStatus("error", message);
+        } finally {
+          clearTimeout(abortTimer);
+          state.pollInFlight = false;
+        }
+      }
+
+      const DEMO_BATCHES = {
+        small: { count: 10, words: 64, maxTokens: 48, label: "10 small", name: "small" },
+        large: { count: 3, words: 1600, maxTokens: 80, label: "3 large", name: "large" },
+        oversize: { count: 1, words: 5000, maxTokens: 80, label: "1 oversize", name: "oversize" }
+      };
+
+      const FILLER_WORDS = [
+        "the", "cat", "sat", "mat", "and", "ran", "far", "now", "one", "two",
+        "red", "fox", "big", "dog", "man", "can", "see", "sun", "sky", "day"
+      ];
+      const promptCache = Object.create(null);
+
+      function promptFor(spec) {
+        if (!promptCache[spec.name]) {
+          const words = new Array(spec.words);
+          for (let index = 0; index < spec.words; index += 1) {
+            words[index] = FILLER_WORDS[index % FILLER_WORDS.length];
+          }
+          promptCache[spec.name] = words.join(" ");
+        }
+        return promptCache[spec.name];
+      }
+
+      function createResultRow(group, requestName) {
+        const row = document.createElement("div");
+        row.className = "result-row";
+        row.dataset.state = "pending";
+
+        const name = document.createElement("span");
+        name.className = "req-name";
+        name.textContent = requestName;
+
+        const status = document.createElement("span");
+        status.className = "status-badge";
+        status.textContent = "\u2026";
+
+        const code = document.createElement("span");
+        code.className = "code-cell";
+        code.textContent = "pending";
+
+        const time = document.createElement("span");
+        time.className = "time-cell";
+        time.textContent = "\u2014";
+
+        row.append(name, status, code, time);
+        group.append(row);
+        return { row: row, status: status, code: code, time: time };
+      }
+
+      function createResultGroup(spec) {
+        state.batchSerial += 1;
+        const results = byId("demo-results");
+        const empty = results.querySelector(".empty");
+        if (empty) {
+          empty.remove();
+        }
+
+        const group = document.createElement("div");
+        group.className = "result-group";
+
+        const title = document.createElement("div");
+        title.className = "result-group-title";
+        const left = document.createElement("span");
+        left.textContent = spec.label + " \u00b7 batch " + state.batchSerial;
+        const right = document.createElement("span");
+        right.textContent = new Date().toLocaleTimeString();
+        title.append(left, right);
+        group.append(title);
+        results.prepend(group);
+        return group;
+      }
+
+      function updateResultRow(ref, next) {
+        ref.row.dataset.state = next.state;
+        ref.status.textContent = next.status;
+        ref.code.textContent = next.code;
+        ref.time.textContent = Math.round(next.ms) + " ms";
+        ref.row.title = next.detail || "";
+      }
+
+      async function readErrorCode(response) {
+        let text = "";
+        try {
+          text = await response.text();
+        } catch (error) {
+          text = "";
+        }
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && parsed.error && typeof parsed.error.code === "string") {
+            return parsed.error.code;
+          }
+          if (parsed && typeof parsed.code === "string") {
+            return parsed.code;
+          }
+        } catch (error) {
+          // Non-JSON upstream errors fall back to the HTTP status label.
+        }
+        return "http_" + response.status;
+      }
+
+      async function sendDemoRequest(spec, ref) {
+        const started = performance.now();
+        let response;
+        try {
+          response = await fetch("/v1/chat/completions", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              model: "mock-model",
+              messages: [{ role: "user", content: promptFor(spec) }],
+              max_tokens: spec.maxTokens,
+              stream: true
+            })
+          });
+        } catch (error) {
+          updateResultRow(ref, {
+            state: "error",
+            status: "\u2014",
+            code: "network_error",
+            ms: performance.now() - started,
+            detail: error && error.message ? error.message : String(error)
+          });
+          return;
+        }
+
+        const status = String(response.status);
+        if (!response.ok) {
+          let code = "http_" + response.status;
+          try {
+            code = await readErrorCode(response);
+          } catch (error) {
+            code = "http_" + response.status;
+          }
+          updateResultRow(ref, {
+            state: "error",
+            status: status,
+            code: code,
+            ms: performance.now() - started,
+            detail: ""
+          });
+          return;
+        }
+
+        try {
+          // Drain the SSE body so the request really finishes and releases
+          // its slot and token reservation before we mark the row complete.
+          await response.text();
+          updateResultRow(ref, {
+            state: "ok",
+            status: status,
+            code: "none",
+            ms: performance.now() - started,
+            detail: ""
+          });
+        } catch (error) {
+          updateResultRow(ref, {
+            state: "error",
+            status: status,
+            code: "stream_error",
+            ms: performance.now() - started,
+            detail: error && error.message ? error.message : String(error)
+          });
+        }
+      }
+
+      function runBatch(kind) {
+        const spec = DEMO_BATCHES[kind];
+        if (!spec) {
+          return;
+        }
+        const group = createResultGroup(spec);
+        for (let index = 0; index < spec.count; index += 1) {
+          const ref = createResultRow(
+            group,
+            spec.name + " " + (index + 1) + "/" + spec.count
+          );
+          sendDemoRequest(spec, ref);
+        }
+      }
+
+      function showEmptyResults() {
+        const results = byId("demo-results");
+        const empty = document.createElement("p");
+        empty.className = "empty";
+        empty.textContent = "No demo requests yet. Click a button to send a batch.";
+        results.replaceChildren(empty);
+      }
+
+      document.querySelectorAll("[data-demo]").forEach(function (button) {
+        button.addEventListener("click", function () {
+          runBatch(button.getAttribute("data-demo"));
+        });
+      });
+
+      byId("clear-results").addEventListener("click", showEmptyResults);
+
+      renderChart(Date.now());
+      pollMetrics();
+      setInterval(pollMetrics, POLL_INTERVAL_MS);
+    }());
+  </script>
+</body>
+</html>

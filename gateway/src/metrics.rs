@@ -45,6 +45,13 @@ pub struct Metrics {
     /// Configured token budget; immutable after construction. Zero means token
     /// limiting is disabled and `tokens_available` is reported as zero.
     token_budget: u64,
+    /// Configured slot and queue limits; immutable after construction and
+    /// exposed in snapshots so the dashboard can draw usage bars.
+    max_concurrent: usize,
+    max_queue: usize,
+    /// Configured per-request context cap; immutable after construction. Zero
+    /// means the cap is disabled.
+    backend_context_tokens: usize,
     /// 413 rejections for either an oversized body or a reservation that can
     /// never fit in the token budget.
     oversize_rejected_total: AtomicU64,
@@ -84,6 +91,12 @@ pub struct MetricsSnapshot {
     pub prompt_estimate_error_abs_sum: u64,
     pub reservation_waste_total: i64,
     pub usage_missing_total: u64,
+    /// Configured limits copied into every snapshot so clients can render
+    /// usage ratios without reading process configuration separately.
+    pub max_concurrent: usize,
+    pub max_queue: usize,
+    pub token_budget: u64,
+    pub backend_context_tokens: usize,
 }
 
 impl Metrics {
@@ -96,6 +109,23 @@ impl Metrics {
     pub fn with_token_budget(token_budget: u32) -> Self {
         Self {
             token_budget: u64::from(token_budget),
+            ..Self::default()
+        }
+    }
+
+    /// Creates metrics that also report the configured slot, queue, token, and
+    /// per-request context limits in snapshots.
+    pub fn with_limits(
+        max_concurrent: usize,
+        max_queue: usize,
+        token_budget: u32,
+        backend_context_tokens: usize,
+    ) -> Self {
+        Self {
+            max_concurrent,
+            max_queue,
+            token_budget: u64::from(token_budget),
+            backend_context_tokens,
             ..Self::default()
         }
     }
@@ -129,6 +159,10 @@ impl Metrics {
                 .load(Ordering::Relaxed),
             reservation_waste_total: self.reservation_waste_total.load(Ordering::Relaxed),
             usage_missing_total: self.usage_missing_total.load(Ordering::Relaxed),
+            max_concurrent: self.max_concurrent,
+            max_queue: self.max_queue,
+            token_budget: self.token_budget,
+            backend_context_tokens: self.backend_context_tokens,
         }
     }
 
@@ -247,9 +281,13 @@ mod tests {
 
     #[test]
     fn token_gauges_follow_reservations_and_budget() {
-        let metrics = Metrics::with_token_budget(1000);
+        let metrics = Metrics::with_limits(4, 16, 1000, 500);
         assert_eq!(metrics.snapshot().tokens_available, 1000);
         assert_eq!(metrics.snapshot().tokens_reserved, 0);
+        assert_eq!(metrics.snapshot().max_concurrent, 4);
+        assert_eq!(metrics.snapshot().max_queue, 16);
+        assert_eq!(metrics.snapshot().token_budget, 1000);
+        assert_eq!(metrics.snapshot().backend_context_tokens, 500);
 
         metrics.inc_in_flight();
         metrics.add_tokens_reserved(400);
@@ -271,6 +309,21 @@ mod tests {
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.tokens_available, 0);
         assert_eq!(snapshot.tokens_reserved, 0);
+        assert_eq!(snapshot.max_concurrent, 0);
+        assert_eq!(snapshot.max_queue, 0);
+        assert_eq!(snapshot.token_budget, 0);
+        assert_eq!(snapshot.backend_context_tokens, 0);
+    }
+
+    #[test]
+    fn snapshot_preserves_configured_limits_without_reservations() {
+        let metrics = Metrics::with_limits(2, 6, 4096, 2048);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.max_concurrent, 2);
+        assert_eq!(snapshot.max_queue, 6);
+        assert_eq!(snapshot.token_budget, 4096);
+        assert_eq!(snapshot.tokens_available, 4096);
+        assert_eq!(snapshot.backend_context_tokens, 2048);
     }
 
     #[test]
