@@ -75,8 +75,13 @@ docs/
   real-backend-findings.md      measurements from one real-backend machine and the
                                 recommended profile derived from them
 tools/probe/
+  results/SUMMARY-config-A2.md  committed Stage 4a.2 probe summary (includes
+                                uncached E4 vary-prompt runs used as rough
+                                prefill basis)
+  results/SUMMARY-config-B.md   committed Config B (qwen3:4b, ctx 4096, np 2)
+                                probe summary: decode rates for 1-2 streams
   results/SUMMARY-config-C.md   committed Config C (qwen3:4b, ctx 2048, np 4)
-                                probe summary used to calibrate the simulator
+                                probe summary: decode rates for 3-4 streams
 ```
 
 ## Running
@@ -531,13 +536,16 @@ longer requests. An exact tokenizer keeps admission counts trustworthy;
 
 ## Stage 5a — calibrated simulator, loadgen, benchmark
 
-- **Calibration source:** `tools/probe/results/SUMMARY-config-C.md` (`qwen3:4b`,
-  Config C `OLLAMA_CONTEXT_LENGTH=2048`, `OLLAMA_NUM_PARALLEL=4`, E3
-  concurrency run). Observed mean per-stream decode rates were 79.58 tok/s at
-  1 active stream, 62.03 at 2, 39.48 at 3, and 38.44 at 4. Mock defaults are
-  `SIM_DECODE_TPS=76.6,58.9,39.48,38.44` and `SIM_PREFILL_TPS=1500`; the probe
-  did not separately measure prefill throughput, so 1500 tok/s is an assumed,
-  configurable default.
+- **Calibration source:** `tools/probe/results/SUMMARY-config-B.md` and
+  `SUMMARY-config-C.md` (`qwen3:4b`, E3 concurrency runs on one machine). Config
+  B (`OLLAMA_CONTEXT_LENGTH=4096`, `OLLAMA_NUM_PARALLEL=2`) measured mean
+  per-stream decode rates of 76.62 tok/s at 1 active stream and 58.88 at 2;
+  Config C (`OLLAMA_CONTEXT_LENGTH=2048`, `OLLAMA_NUM_PARALLEL=4`) measured
+  39.48 at 3 and 38.44 at 4. Mock defaults are
+  `SIM_DECODE_TPS=76.6,58.9,39.48,38.44`. `SIM_PREFILL_TPS=1500` is a rough
+  figure from the uncached E4 probe runs (`SUMMARY-config-A2.md`,
+  `--vary-prompt`, about 1.4-1.8k tok/s), a configurable default rather than a
+  separately calibrated prefill model.
 - **Enablement:** the simulator is active only when `SIM_PARALLEL > 0`. The
   default `0` keeps the original fixed-delay mock path unchanged.
 - **Slots and queue:** `SIM_PARALLEL` bounds concurrently running simulated
@@ -1361,15 +1369,17 @@ extraction.
 - **Metrics snapshots:** counters are independent atomics; a snapshot is
   point-in-time, not a cross-counter transaction. Tests poll `/metrics` until
   the expected settled state before asserting sums.
-- **Simulator fidelity (Stage 5a):** the simulator is calibrated from one
-  machine's Config C Ollama E3 run. It models parallel slots, shared KV,
-  prefill/decode timing, and rejection/abort, but not continuous batching,
-  backend-internal scheduling, prefix caching, context shift, KV preemption,
-  GPU/kernel variability, or host contention. `SIM_PREFILL_TPS=1500` was not
-  measured by the probe. Decode rates are indexed only by active stream count
-  and hold the last configured entry beyond the list (no interpolation or
-  extrapolation). Timing uses per-token sleeps, so timer wakeup jitter and
-  stream write backpressure affect observed times.
+- **Simulator fidelity (Stage 5a):** the simulator's decode-rate table combines
+  one machine's Config B (1-2 streams) and Config C (3-4 streams) Ollama E3
+  runs. It models parallel slots, shared KV, prefill/decode timing, and
+  rejection/abort, but not continuous batching, backend-internal scheduling,
+  prefix caching, context shift, KV preemption, GPU/kernel variability, or host
+  contention. `SIM_PREFILL_TPS=1500` is a rough figure from the uncached E4
+  probe runs (about 1.4-1.8k tok/s), not a separately calibrated prefill model.
+  Decode rates are indexed only by active stream count and hold the last
+  configured entry beyond the list (no interpolation or extrapolation). Timing
+  uses per-token sleeps, so timer wakeup jitter and stream write backpressure
+  affect observed times.
 - **Simulator KV no-preemption:** prompt KV is checked only after a slot is
   granted, and growth failure aborts the response mid-stream rather than
   preempting another request. A prompt that does not fit at start returns 500

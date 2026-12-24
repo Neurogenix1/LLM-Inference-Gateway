@@ -6,6 +6,26 @@ backend (including a calibrated simulator), an open-loop load generator,
 benchmark runners, a standalone Ollama probe, and an optional built-in live
 dashboard (plain embedded HTML/JS, enabled with `DASHBOARD=1`).
 
+## Highlights
+
+- **Simulator benchmark (Stage 5a):** across 60 measurement runs, 1980 requests
+  produced 1803 successes, 92 explicit rejections, and 85 failures. All failures
+  occurred in `direct` and `slots-only`; the token-budget modes had zero
+  KV/backend failures, at the cost of higher latency and `queue_wait_timeout`
+  rejections.
+- **Aging sweep (Stage 5a.2):** with an 80/20 small/large mix, pure skip-ahead
+  (`SCHEDULER_AGING_MS=600000`) produced zero aged barriers and reduced
+  small-class queue-timeout rejections and small-class p50 latency; 0-15 s
+  thresholds behaved like FIFO. Starvation under a small-heavy workload was not
+  tested.
+- **Real-backend benchmark (Stage 5b):** 440 requests produced 428 successes, 12
+  explicit rejections, and 0 failures; the gateway rejected all 3 oversize
+  requests with 413 `context_exceeded` while direct mode silently truncated all
+  3 (n=3 per mode). The token budget did not bind, and 238/428 successes had
+  empty visible content.
+
+Implemented with a coding agent; design decisions and review by the author.
+
 ## Problem
 
 LLM serving backends have hard limits on concurrent streams, context length,
@@ -323,10 +343,13 @@ The results below are limited to the committed summaries:
 
 ### Simulator benchmark (Stage 5a)
 
-The simulator was calibrated against the Config C Ollama probe
-(`qwen3:4b`, context 2048, 4 parallel slots) and then run with
-`SIM_PARALLEL=4`, `KV_POOL_TOKENS=8192`, the calibrated decode-rate table, and
-an assumed `SIM_PREFILL_TPS=1500`. The mock reserves prompt KV at request start
+The simulator's decode-rate table comes from the Ollama probe E3 concurrency
+runs on one machine (`qwen3:4b`): 1-2 stream rates come from Config B (context
+4096, 2 parallel slots; 76.62 and 58.88 tok/s) and 3-4 stream rates come from
+Config C (context 2048, 4 parallel slots; 39.48 and 38.44 tok/s). The benchmark
+then ran with `SIM_PARALLEL=4`, `KV_POOL_TOKENS=8192`, that decode-rate table,
+and `SIM_PREFILL_TPS=1500`, a rough figure from the uncached E4 probe runs
+(about 1.4-1.8k tok/s). The mock reserves prompt KV at request start
 and one additional token per generated token, and **does not preempt**: an
 unaffordable prompt returns HTTP 500 `kv_pool_exhausted`, and mid-stream growth
 failure aborts the stream.
@@ -439,10 +462,10 @@ improvement is claimed from these runs, and the samples are small.
   committed summaries report facts and do not rank modes or establish causation.
 - **Simulator is not a preempting server.** The mock fails requests
   (`kv_pool_exhausted` / stream abort) instead of preempting running work as
-  vLLM-style servers may. Its decode table is calibrated from the Config C probe
-  on one machine, and the 1500 tok/s prefill rate was assumed because the probe
-  did not measure prefill throughput separately. Prompt tokens in the simulator
-  are whitespace-separated words.
+  vLLM-style servers may. Its decode table combines one machine's Config B probe
+  (1-2 streams) and Config C probe (3-4 streams), and `SIM_PREFILL_TPS=1500` is a
+  rough figure from the uncached E4 probe runs (about 1.4-1.8k tok/s). Prompt
+  tokens in the simulator are whitespace-separated words.
 - **Approximate counting is unsafe for active limits by default.** The
   approximate tokenizer under-counted Persian by about 2.3x and code by about
   1.5x on the measured backend. Startup therefore requires an exact tokenizer
